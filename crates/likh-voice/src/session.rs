@@ -36,7 +36,8 @@ const READY_FALLBACK: Duration = Duration::from_millis(1500);
 const MAX_WAITING_TEXT: usize = 8;
 const MAX_TEXT_CHARS: usize = 4000;
 
-/// The thread's standing rules, ahead of the app's own instructions.
+/// The thread's standing rules, in place of the coding prompt Codex puts ahead
+/// of everything: about 7,000 tokens on every step, about work this thread can't do.
 const THREAD_RULES: &str = "You are the action side of likh Live, a voice assistant on the user's computer. \
 Use only the tools likh supplies in this conversation. You have no shell, files, web or other apps. \
 Never say something happened unless a tool result says so. Keep answers short; they are spoken.";
@@ -46,7 +47,11 @@ pub(crate) struct Setup {
     pub(crate) tools: Vec<Value>,
     pub(crate) names: HashSet<String>,
     pub(crate) instructions: String,
+    pub(crate) model: Option<&'static str>,
 }
+
+/// Codex's faster lane for a model.
+const FAST: &str = "priority";
 
 /// Where startup is: each step waits for one response from Codex.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,6 +95,9 @@ struct Session {
     media: Media,
     offer: Option<String>,
     step: Step,
+    /// The `model/list` request, and what it said. A thread doesn't wait for it.
+    listing: Option<i64>,
+    models: Option<Value>,
     thread_id: Option<String>,
     source: Option<Source>,
     /// A recording stands in for the mic and the speaker.
@@ -215,6 +223,8 @@ fn open(setup: Setup, commands: Receiver<Command>, events: Sender<Event>, workdi
         media,
         offer: Some(offer),
         step: Step::Initialize(initialize),
+        listing: None,
+        models: None,
         thread_id: None,
         source: Some(source),
         recorded: recording.is_some(),
@@ -401,6 +411,11 @@ impl Session {
             stopping.request = None;
             return Ok(());
         }
+        if self.listing.is_some() && self.listing == id {
+            self.listing = None;
+            self.models = Some(message["result"]["data"].clone());
+            return Ok(());
+        }
         let failure = message.get("error").map(|error| codex::readable(error["message"].as_str().unwrap_or("")));
         let result = &message["result"];
         match self.step {
@@ -409,6 +424,9 @@ impl Session {
                     return Err(format!("Codex didn't start Live: {reason}"));
                 }
                 self.server.notify("initialized", json!({}))?;
+                if self.setup.model.is_some() {
+                    self.listing = Some(self.server.request("model/list", json!({}))?);
+                }
                 let account = self.server.request("account/read", json!({ "refreshToken": false }))?;
                 self.step = Step::Account(account);
             }
@@ -448,12 +466,7 @@ impl Session {
     }
 
     fn thread_params(&self) -> Value {
-        let mut rules = THREAD_RULES.to_owned();
-        if !self.setup.instructions.trim().is_empty() {
-            rules.push_str("\n\n");
-            rules.push_str(&self.setup.instructions);
-        }
-        json!({
+        let mut params = json!({
             "cwd": self.workdir.to_string_lossy(),
             "ephemeral": true,
             "environments": [],
@@ -461,8 +474,18 @@ impl Session {
             "sandbox": "read-only",
             "dynamicTools": self.setup.tools,
             "useSearchMcp": false,
-            "developerInstructions": rules,
-        })
+            // Not `isolatedDynamicTools`, though it saves 6,000 tokens a step:
+            // Codex won't start a voice call on an isolated thread.
+            "baseInstructions": THREAD_RULES,
+            "developerInstructions": self.setup.instructions,
+        });
+        if let Some((model, fast)) = self.setup.model.and_then(|m| Some((m, offered(m, self.models.as_ref())?))) {
+            params["model"] = json!(model);
+            if fast {
+                params["serviceTier"] = json!(FAST);
+            }
+        }
+        params
     }
 
     fn realtime_params(&self, thread_id: &str, offer: String) -> Value {
@@ -769,6 +792,14 @@ impl Session {
             self.begin_stop(End::Asked);
         }
     }
+}
+
+/// Does this sign-in have `model`, and in the fast lane? None when it doesn't.
+/// A list that didn't come in time isn't a no.
+pub(crate) fn offered(model: &str, models: Option<&Value>) -> Option<bool> {
+    let Some(list) = models.and_then(Value::as_array) else { return Some(true) };
+    let found = list.iter().find(|m| m["id"] == model)?;
+    Some(found["serviceTiers"].as_array().is_some_and(|tiers| tiers.iter().any(|t| t["id"] == FAST)))
 }
 
 /// Only a ChatGPT sign-in: Live never falls back to a paid API key.

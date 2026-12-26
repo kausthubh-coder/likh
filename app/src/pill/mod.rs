@@ -26,6 +26,8 @@ use tiny_skia::{
 pub mod live;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::use_up_launch_activation;
 #[cfg(target_os = "windows")]
 mod windows;
 

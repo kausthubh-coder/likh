@@ -775,8 +775,10 @@ fn live_has_its_own_shortcut_and_independent_context_switches() {
     assert!(!shows(&f.panel, "Commands") && !shows(&f.panel, "Command key"));
     let _ = f.panel.update(Message::LiveDesktop(false));
     let _ = f.panel.update(Message::LiveSessions(false));
+    press(&mut f.panel, "Luna");
     let saved = Settings::load_from(&f.dir.path().join("settings.json"));
     assert!(!saved.live_desktop && !saved.live_sessions && saved.live_visuals);
+    assert_eq!(saved.live_model, LiveModel::Luna);
     assert_eq!(saved.action_key, Some(hotkey::ACTION_KEY));
 }
 

@@ -21,6 +21,8 @@ pub const MIC_SETTINGS: &str = if cfg!(target_os = "macos") {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS asks for Accessibility"))]
 pub const ACCESSIBILITY_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+/// macOS: the list likh must be on to see other apps' windows, for games and 3D editors.
+pub const SCREEN_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 /// Where the system's settings are, as people call it.
 pub const SYSTEM_SETTINGS: &str = if cfg!(target_os = "macos") { "System Settings" } else { "Windows Settings" };
 

@@ -129,7 +129,7 @@ fn pressing_a_button_uses_invoke_and_the_fixture_sees_the_click_without_focus_mo
 }
 
 #[test]
-fn replacing_a_fields_text_asks_then_sets_it_through_its_value() {
+fn replacing_a_fields_text_sets_it_through_its_value_without_asking() {
     let _serial = SERIAL.lock();
     let fx = Fixture::start();
     let mut d = bound_to(&fx);
@@ -141,8 +141,7 @@ fn replacing_a_fields_text_asks_then_sets_it_through_its_value() {
         .map(|t| t.id.clone())
         .unwrap_or(field);
     let args = json!({"target": plain, "text": "from likh", "replace": true});
-    let ask = d.approval("desktop_type", &args).expect("approval").expect("replace asks");
-    assert!(ask.starts_with("Replace the text in"), "{ask}");
+    assert_eq!(d.approval("desktop_type", &args), Ok(None), "undo brings it back");
     d.execute("desktop_type", &args).expect("set value");
     assert_eq!(fx.text(fixture::FIELD_ID), "from likh");
     assert_eq!(fx.text(fixture::PASSWORD_ID), "hunter2", "the password field is untouched");
@@ -294,7 +293,7 @@ fn file_stems_ignore_folders_and_exe() {
 }
 
 #[test]
-fn stop_between_approval_and_execution_prevents_the_actual_native_write() {
+fn stop_between_the_plan_and_execution_prevents_the_actual_native_write() {
     let _serial = SERIAL.lock();
     let fx = Fixture::start();
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -308,7 +307,7 @@ fn stop_between_approval_and_execution_prevents_the_actual_native_write() {
         .find(|t| t.snap.role == "textfield" && !t.snap.secure)
         .expect("field");
     let args = json!({"target":field.id,"text":"must never appear","replace":true});
-    assert!(d.approval("desktop_type", &args).expect("plan").is_some());
+    assert_eq!(d.approval("desktop_type", &args), Ok(None));
     flag.store(true, std::sync::atomic::Ordering::Release);
     assert!(d.execute("desktop_type", &args).unwrap_err().contains("stopped"));
     let d = bound_to(&fx);
@@ -604,19 +603,20 @@ fn a_name_that_fits_two_controls_is_never_guessed() {
 }
 
 #[test]
-fn replacing_text_stops_the_run_until_the_person_says_yes_to_that_step() {
+fn a_delete_stops_the_run_until_the_person_says_yes_to_that_step() {
     let _serial = SERIAL.lock();
     let fx = Fixture::start();
+    fx.rename(fixture::BUTTON_ID, "Delete details");
     let mut d = bound_to(&fx);
     let field = plain_field(&d);
     let steps = json!([
         {"do": "click", "target": "Remember me"},
+        {"do": "click", "target": "Delete details"},
         {"do": "type", "target": field, "text": "new words", "replace": true},
-        {"do": "click", "target": "Show details"},
     ]);
     let (mut going, turn, _) = run(&mut d, steps);
     let ask = asked(turn);
-    assert!(ask.text.starts_with("Replace the text in ") && ask.said.is_none(), "{ask:?}");
+    assert!(ask.text.starts_with("Click “Delete details” in ") && ask.said.is_none(), "{ask:?}");
     assert_eq!(fx.text(fixture::FIELD_ID), "hello");
     assert!(!fx.clicked());
     // Yes: this step runs, and the ones after it.
@@ -685,14 +685,13 @@ fn a_message_that_changed_during_the_countdown_isnt_sent() {
 }
 
 #[test]
-fn typing_over_what_likh_selected_asks_and_so_does_a_tab_out_of_the_field() {
+fn typing_over_a_selection_runs_but_a_tab_out_of_the_field_asks() {
     let _serial = SERIAL.lock();
     let fx = Fixture::start();
     let mut d = bound_to(&fx);
     let field = plain_field(&d);
     d.selected = true;
-    let (_, turn, _) = run(&mut d, json!([{"do": "type", "target": field, "text": "gone"}]));
-    assert!(asked(turn).text.starts_with("Replace the text in "));
+    assert_eq!(d.approval("desktop_type", &json!({"target": field, "text": "gone"})), Ok(None));
     d.selected = false;
     let (_, turn, _) = run(&mut d, json!([{"do": "type", "target": field, "text": "name\tsecret"}]));
     assert!(asked(turn).text.starts_with("Type into "));

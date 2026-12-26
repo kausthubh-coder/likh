@@ -75,14 +75,17 @@ const MAX_TOOLS: usize = 32;
 /// They are the only tools the session's Codex thread has. `instructions` tell
 /// the voice model what it is for.
 pub fn start(tools: Vec<Value>, instructions: String) -> Result<(Sender<Command>, Receiver<Event>), String> {
-    start_with_mic(tools, instructions, None)
+    start_with_mic(tools, instructions, None, None)
 }
 
 /// Use the same input selected for dictation. Never silently switch to another mic.
+/// `model` does the call's work (the voice is always GPT Live); None is the one
+/// picked in Codex, and so is a model this sign-in doesn't have.
 pub fn start_with_mic(
     tools: Vec<Value>,
     instructions: String,
     microphone: Option<String>,
+    model: Option<&'static str>,
 ) -> Result<(Sender<Command>, Receiver<Event>), String> {
     let names = check_tools(&tools)?;
     // Before the thread starts, so a caller never reads the last session's counts.
@@ -91,7 +94,9 @@ pub fn start_with_mic(
     let (event_tx, event_rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("likh-voice".into())
-        .spawn(move || session::run(session::Setup { tools, names, instructions, microphone }, command_rx, event_tx))
+        .spawn(move || {
+            session::run(session::Setup { tools, names, instructions, microphone, model }, command_rx, event_tx)
+        })
         .map_err(|error| format!("Live couldn't start a thread: {error}"))?;
     Ok((command_tx, event_rx))
 }

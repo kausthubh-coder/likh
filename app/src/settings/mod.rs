@@ -89,6 +89,34 @@ impl SilenceStop {
     }
 }
 
+/// The model that does the work in a Live conversation. The voice is always GPT Live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveModel {
+    #[default]
+    Terra,
+    Luna,
+}
+
+impl LiveModel {
+    pub const ALL: [LiveModel; 2] = [LiveModel::Terra, LiveModel::Luna];
+
+    /// Codex's id for it.
+    pub fn id(self) -> &'static str {
+        match self {
+            LiveModel::Terra => "gpt-6.1-terra",
+            LiveModel::Luna => "gpt-6-luna",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LiveModel::Terra => "Terra",
+            LiveModel::Luna => "Luna",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -103,6 +131,7 @@ pub struct Settings {
     pub live_desktop: bool,
     pub live_sessions: bool,
     pub live_visuals: bool,
+    pub live_model: LiveModel,
     /// A mouse button that works like the action key. Never the same button as `mouse`.
     pub action_mouse: MouseTrigger,
     pub mode: Mode,
@@ -147,6 +176,7 @@ impl Default for Settings {
             live_desktop: true,
             live_sessions: true,
             live_visuals: true,
+            live_model: LiveModel::default(),
             action_mouse: MouseTrigger::default(),
             mode: Mode::default(),
             engine: Engine::default(),

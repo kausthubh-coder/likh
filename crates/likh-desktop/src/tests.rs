@@ -179,3 +179,13 @@ fn long_text_is_cancellable_without_breaking_utf8() {
     assert_eq!(super::text_chunks(&data).next().map(str::chars).map(Iterator::count), Some(96));
     assert_eq!(super::text_chunks("").count(), 0);
 }
+
+#[test]
+fn only_an_escape_likh_pressed_is_its_own() {
+    note_escape(&policy::parse_combo("enter").expect("enter"));
+    assert!(!escape_was_ours());
+    note_escape(&policy::parse_combo("esc").expect("esc"));
+    assert!(escape_was_ours());
+    std::thread::sleep(ESCAPE_ECHO + Duration::from_millis(20));
+    assert!(!escape_was_ours(), "a later one is the person's");
+}

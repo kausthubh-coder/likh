@@ -6,7 +6,7 @@
 mod ffi;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ffi::{Ax, CGPoint, CGRect, CGSize, Cf};
@@ -23,6 +23,14 @@ const CAPTURE_PERMISSION: &str = "likh needs the Screen Recording permission to 
 /// One look stops after this long and says it's partial.
 const WALK_TIME: Duration = Duration::from_millis(2500);
 
+/// What sits outside the window (the rest of a long page) is looked into after
+/// everything on show, and only this much longer: a few apps misplace a
+/// container whose contents are on show.
+const OFF_SCREEN_TIME: Duration = Duration::from_millis(100);
+/// How long a browser gets to put its page in the tree after it's asked to.
+/// Chrome waits two seconds before it starts.
+const PAGE_TIME: Duration = Duration::from_millis(3500);
+
 /// Nothing to restore on macOS: coordinates don't depend on the thread.
 pub struct Scope;
 
@@ -37,6 +45,9 @@ pub struct Window {
     pub rect: Rect,
     ax: Ax,
     number: Option<u32>,
+    /// The app says nothing about it (many games): `ax` is the app itself, and
+    /// macOS' own window list is all likh knows.
+    bare: bool,
 }
 
 pub struct RunningApp {
@@ -52,8 +63,19 @@ pub struct Installed {
 #[derive(Default)]
 pub struct Os {
     /// Apps already asked to build their web accessibility tree.
-    woke: RefCell<HashSet<u32>>,
+    woke: RefCell<HashMap<u32, Woke>>,
     timeout_set: RefCell<bool>,
+}
+
+/// Roles worth calling collapsed.
+const OPENS: &[&str] = &["popup", "combobox", "disclosure", "listitem", "menuitem"];
+
+struct Woke {
+    at: Instant,
+    /// It draws its windows as web pages, so there's a page to wait for.
+    web: bool,
+    /// likh switched this on, so likh switches it off.
+    enhanced: bool,
 }
 
 const ATTRS: &[&str] = &[
@@ -144,7 +166,12 @@ fn read(el: &Ax, names: &Cf, pid: u32, want_text: bool) -> Option<(Snapshot, Vec
         pid,
         state: targets::State {
             // AXExpanded on menus and pop-ups, AXDisclosing on outline rows.
-            expanded: v[11].as_ref().and_then(Cf::boolean).or_else(|| v[13].as_ref().and_then(Cf::boolean)),
+            // Chromium says "not expanded" about every link and text on a page.
+            expanded: v[11]
+                .as_ref()
+                .and_then(Cf::boolean)
+                .or_else(|| v[13].as_ref().and_then(Cf::boolean))
+                .filter(|open| *open || OPENS.contains(&canonical)),
             // A checkbox's AXValue is 0, 1 or 2 (mixed). Read only for these
             // roles: a field's AXValue is its text.
             checked: matches!(canonical, "checkbox" | "switch" | "radio")
@@ -164,6 +191,57 @@ fn read(el: &Ax, names: &Cf, pid: u32, want_text: bool) -> Option<(Snapshot, Vec
 
 fn ax_error(e: i32) -> String {
     if e == ffi::API_DISABLED { PERMISSION.into() } else { format!("macOS Accessibility didn't answer (error {e})") }
+}
+
+fn flags(mods: &[Mod]) -> u64 {
+    mods.iter().fold(0u64, |f, m| {
+        f | match m {
+            Mod::Meta => 0x10_0000,
+            Mod::Shift => 0x2_0000,
+            Mod::Ctrl => 0x4_0000,
+            Mod::Alt => 0x8_0000,
+        }
+    })
+}
+
+/// The kinds of app that draw with a web page, by where their renderer sits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Web {
+    Browser,
+    Electron,
+}
+
+fn web_app(program: &str) -> Option<Web> {
+    let (bundle, _) = program.split_once("/Contents/MacOS/")?;
+    let entries = |dir: &str| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|rd| rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+            .unwrap_or_default()
+    };
+    let renderer = |names: &[String]| names.iter().any(|n| n.ends_with("Helper (Renderer).app"));
+    let frameworks = format!("{bundle}/Contents/Frameworks");
+    let inside = entries(&frameworks);
+    if renderer(&inside) {
+        return Some(Web::Electron);
+    }
+    inside
+        .iter()
+        .filter(|f| f.ends_with(".framework"))
+        .any(|f| {
+            let versions = format!("{frameworks}/{f}/Versions");
+            entries(&versions).iter().any(|v| renderer(&entries(&format!("{versions}/{v}/Helpers"))))
+        })
+        .then_some(Web::Browser)
+}
+
+/// May likh take pictures of other apps' windows?
+pub fn pictures_allowed() -> bool {
+    ffi::screen_capture_allowed()
+}
+
+/// macOS asks the person, once.
+pub fn ask_for_pictures() {
+    ffi::request_screen_capture();
 }
 
 /// The login window has the screen.
@@ -232,13 +310,50 @@ impl Os {
             .ok_or_else(|| "No app is in front.".into())
     }
 
-    /// Electron and Chromium build their accessibility tree only when asked.
+    /// Electron and Chromium build their accessibility tree only when asked:
+    /// Electron through its own switch, browsers through VoiceOver's.
     fn wake(&self, app: &Ax, pid: u32) {
-        if self.woke.borrow_mut().insert(pid)
-            && let Some(yes) = ffi::cf_true()
-        {
-            app.set("AXManualAccessibility", &yes);
+        let mut woke = self.woke.borrow_mut();
+        if woke.contains_key(&pid) {
+            return;
         }
+        let Some(yes) = ffi::cf_true() else { return };
+        let web = ffi::program_path(pid).and_then(|p| web_app(&p));
+        app.set("AXManualAccessibility", &yes);
+        let on = || app.attr("AXEnhancedUserInterface").ok().flatten().and_then(|v| v.boolean()) == Some(true);
+        let enhanced = web == Some(Web::Browser) && !on() && {
+            app.set("AXEnhancedUserInterface", &yes);
+            true
+        };
+        woke.insert(pid, Woke { at: Instant::now(), web: web.is_some(), enhanced });
+    }
+
+    /// Asks the app in front to get its controls ready, so the first look at
+    /// it doesn't wait.
+    pub fn warm(&self) {
+        if self.ready().is_ok()
+            && let Ok(pid) = self.front_pid()
+            && pid != std::process::id()
+            && let Some(app) = Ax::application(pid as i32)
+        {
+            self.wake(&app, pid);
+        }
+    }
+
+    /// The call is over: browsers go back to how they were.
+    pub fn rest(&self) {
+        for (pid, _) in self.woke.borrow_mut().drain().filter(|(_, w)| w.enhanced) {
+            if let (Some(app), Some(no)) = (Ax::application(pid as i32), ffi::cf_bool(false)) {
+                app.set("AXEnhancedUserInterface", &no);
+            }
+        }
+    }
+
+    /// Brings the first window that isn't likh's to the front.
+    pub fn step_aside(&self) -> Result<(), String> {
+        let name = self.open_apps().into_iter().next().ok_or("No other app has a window open.")?;
+        let app = self.running_app(&name)?.ok_or("No other app has a window open.")?;
+        self.activate(&app)
     }
 
     pub fn foreground(&self) -> Result<Window, String> {
@@ -253,9 +368,11 @@ impl Os {
         let window = ["AXFocusedWindow", "AXMainWindow"]
             .iter()
             .find_map(|a| app.attr(a).ok().flatten().filter(Cf::is_ax_element))
-            .map(Ax)
-            .ok_or("The app has no window open.")?;
-        self.window(&app, window, pid)
+            .map(Ax);
+        match window {
+            Some(window) => self.window(&app, window, pid),
+            None => bare_window(app, pid, None).ok_or_else(|| "The app has no window open.".into()),
+        }
     }
 
     fn window(&self, app: &Ax, window: Ax, pid: u32) -> Result<Window, String> {
@@ -272,16 +389,19 @@ impl Os {
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| format!("app {pid}"));
         let number = window_number(pid, &snap.rect);
-        Ok(Window { pid, app: app_name, title: snap.name, rect: snap.rect, ax: window, number })
+        Ok(Window { pid, app: app_name, title: snap.name, rect: snap.rect, ax: window, number, bare: false })
     }
 
     pub fn same_window(&self, a: &Window, b: &Window) -> bool {
-        a.pid == b.pid && a.ax.equal(&b.ax)
+        a.pid == b.pid && if a.bare || b.bare { a.number == b.number } else { a.ax.equal(&b.ax) }
     }
 
     /// The same window read again: None when it's closed or minimized.
     pub fn refresh(&self, window: &Window) -> Option<Window> {
         self.ready().ok()?;
+        if window.bare {
+            return bare_window(window.ax.clone(), window.pid, window.number);
+        }
         let minimized = window.ax.attr("AXMinimized").ok().flatten().and_then(|v| v.boolean());
         if minimized == Some(true) {
             return None;
@@ -297,15 +417,40 @@ impl Os {
 
     pub fn controls(&self, window: &Window, include_context: bool, budget: usize) -> Result<Walk<Element>, String> {
         self.ready()?;
+        if window.bare {
+            return Ok(Walk { items: Vec::new(), truncated: false });
+        }
+        let page_by = self.woke.borrow().get(&window.pid).filter(|w| w.web).map(|w| w.at + PAGE_TIME);
+        loop {
+            let (walk, page) = self.walk(window, include_context, budget)?;
+            if page || page_by.is_none_or(|by| Instant::now() >= by) {
+                return Ok(walk);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    /// The controls, and whether a web page with something in it is among them.
+    fn walk(&self, window: &Window, include_context: bool, budget: usize) -> Result<(Walk<Element>, bool), String> {
         let names = ffi::cfstr_array(ATTRS).ok_or("out of memory")?;
         let started = Instant::now();
         let mut stack = vec![window.ax.clone()];
         let mut items = Vec::new();
         let mut seen = 0usize;
         let mut truncated = false;
-        while let Some(el) = stack.pop() {
-            if seen >= budget || started.elapsed() > WALK_TIME {
-                truncated = true;
+        let mut page = false;
+        let mut off_screen = Vec::new();
+        // Set once everything on show has been read.
+        let mut last_call: Option<Duration> = None;
+        loop {
+            if stack.is_empty() && last_call.is_none() {
+                last_call = Some(started.elapsed() + OFF_SCREEN_TIME);
+                stack = std::mem::take(&mut off_screen);
+                stack.reverse();
+            }
+            let Some(el) = stack.pop() else { break };
+            if seen >= budget || started.elapsed() > last_call.unwrap_or(WALK_TIME) {
+                truncated = last_call.is_none();
                 break;
             }
             seen += 1;
@@ -315,18 +460,21 @@ impl Os {
                 }
                 continue;
             };
+            page |= snap.role == "document" && !children.is_empty();
+            let hidden = !snap.rect.is_empty() && snap.rect.intersect(&window.rect).is_none();
             let listed =
                 targets::INTERACTIVE.contains(&snap.role) || (include_context && targets::CONTEXT.contains(&snap.role));
             if listed && !is_window && !snap.rect.is_empty() {
                 items.push((Element(el.clone()), snap));
             }
-            for child in children.into_iter().rev() {
-                if child.is_ax_element() {
-                    stack.push(Ax(child));
-                }
+            let children = children.into_iter().filter(Cf::is_ax_element).map(Ax);
+            if hidden && last_call.is_none() {
+                off_screen.extend(children);
+            } else {
+                stack.extend(children.rev());
             }
         }
-        Ok(Walk { items, truncated })
+        Ok((Walk { items, truncated }, page))
     }
 
     pub fn snapshot(&self, e: &Element) -> Option<Snapshot> {
@@ -413,54 +561,79 @@ impl Os {
         Ok(false)
     }
 
+    /// Whose window a click at this point reaches. macOS' own hit test comes
+    /// first: the window list also has overlays that let clicks through (the
+    /// Dock keeps one over the whole screen, above every app).
     pub fn pid_at(&self, x: f64, y: f64) -> Option<u32> {
         let own = std::process::id();
-        let (_, pid_key, _, _, bounds_key, alpha_key) = ffi::keys();
+        let hit = Ax::system_wide().and_then(|sys| sys.at(x, y)).and_then(|el| el.pid());
+        if hit.is_some_and(|pid| pid != own) {
+            return hit;
+        }
+        let screens: Vec<Rect> = self.displays().unwrap_or_default().iter().map(|d| d.native).collect();
+        let (_, pid_key, _, layer_key, bounds_key, alpha_key) = ffi::keys();
         ffi::window_list().iter().find_map(|w| {
             let pid = w.get(pid_key)?.number()? as u32;
             let alpha = w.get(alpha_key).and_then(|a| a.number()).unwrap_or(1.0);
             let b = w.get(bounds_key)?.rect_from_dict()?;
             let r = Rect::new(b.origin.x, b.origin.y, b.size.width, b.size.height);
-            (pid != own && alpha > 0.0 && r.contains(x, y)).then_some(pid)
+            let above = w.get(layer_key).and_then(|l| l.number()).is_some_and(|layer| layer > 0.0);
+            let overlay = above && screens.iter().any(|screen| r.close_to(screen, 1.0));
+            (pid != own && !overlay && alpha > 0.0 && r.contains(x, y)).then_some(pid)
         })
     }
 
-    pub fn click(&self, x: f64, y: f64, button: Button, clicks: u32) -> Result<(), String> {
+    /// The pointer glides the last stretch: apps open hover menus on movement,
+    /// not on a pointer that is suddenly there.
+    pub fn move_to(&self, x: f64, y: f64) -> Result<(), String> {
+        self.ready()?;
+        let mut ok = true;
+        for left in [6.0, 3.0, 0.0] {
+            ok &= ffi::post_mouse(ffi::MOUSE_MOVED, CGPoint { x: x - left, y }, 0, 0, 0);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if ok { Ok(()) } else { Err("macOS didn't move the pointer".into()) }
+    }
+
+    pub fn click(&self, x: f64, y: f64, button: Button, clicks: u32, held: &[Mod]) -> Result<(), String> {
         self.ready()?;
         let at = CGPoint { x, y };
-        let (down, up, b) = match button {
-            Button::Left => (ffi::MOUSE_LEFT_DOWN, ffi::MOUSE_LEFT_UP, 0),
-            Button::Right => (ffi::MOUSE_RIGHT_DOWN, ffi::MOUSE_RIGHT_UP, 1),
-            Button::Middle => (ffi::MOUSE_OTHER_DOWN, ffi::MOUSE_OTHER_UP, 2),
-        };
-        let mut ok = ffi::post_mouse(ffi::MOUSE_MOVED, at, 0, 0);
-        std::thread::sleep(Duration::from_millis(15));
-        for nth in 1..=i64::from(clicks) {
-            ok &= ffi::post_mouse(down, at, b, nth);
-            std::thread::sleep(Duration::from_millis(10));
-            ok &= ffi::post_mouse(up, at, b, nth);
-        }
+        let (down, _, up, b) = mouse(button);
+        let ok = holding(held, |flags| {
+            let mut ok = ffi::post_mouse(ffi::MOUSE_MOVED, at, 0, 0, flags);
+            std::thread::sleep(Duration::from_millis(15));
+            for nth in 1..=i64::from(clicks) {
+                ok &= ffi::post_mouse(down, at, b, nth, flags);
+                std::thread::sleep(Duration::from_millis(10));
+                ok &= ffi::post_mouse(up, at, b, nth, flags);
+            }
+            ok
+        });
         if ok { Ok(()) } else { Err("macOS didn't take the click".into()) }
     }
 
-    /// Left button down at `from`, glide to `to` with drag events, up. The
-    /// button always comes up.
-    pub fn drag(&self, from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
+    /// Button down at `from`, glide to `to` with drag events, up. The button
+    /// always comes up.
+    pub fn drag(&self, from: (f64, f64), to: (f64, f64), button: Button, held: &[Mod]) -> Result<(), String> {
         const STEPS: u32 = 12;
         self.ready()?;
+        let (down, dragged, up, b) = mouse(button);
         let start = CGPoint { x: from.0, y: from.1 };
-        let mut ok = ffi::post_mouse(ffi::MOUSE_MOVED, start, 0, 0);
-        std::thread::sleep(Duration::from_millis(15));
-        ok &= ffi::post_mouse(ffi::MOUSE_LEFT_DOWN, start, 0, 1);
-        std::thread::sleep(Duration::from_millis(40));
-        for i in 1..=STEPS {
-            let t = f64::from(i) / f64::from(STEPS);
-            let at = CGPoint { x: from.0 + (to.0 - from.0) * t, y: from.1 + (to.1 - from.1) * t };
-            ok &= ffi::post_mouse(ffi::MOUSE_LEFT_DRAGGED, at, 0, 0);
-            std::thread::sleep(Duration::from_millis(12));
-        }
-        std::thread::sleep(Duration::from_millis(40));
-        ok &= ffi::post_mouse(ffi::MOUSE_LEFT_UP, CGPoint { x: to.0, y: to.1 }, 0, 1);
+        let ok = holding(held, |flags| {
+            let mut ok = ffi::post_mouse(ffi::MOUSE_MOVED, start, 0, 0, flags);
+            std::thread::sleep(Duration::from_millis(15));
+            ok &= ffi::post_mouse(down, start, b, 1, flags);
+            std::thread::sleep(Duration::from_millis(40));
+            for i in 1..=STEPS {
+                let t = f64::from(i) / f64::from(STEPS);
+                let at = CGPoint { x: from.0 + (to.0 - from.0) * t, y: from.1 + (to.1 - from.1) * t };
+                ok &= ffi::post_mouse(dragged, at, b, 0, flags);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            ok &= ffi::post_mouse(up, CGPoint { x: to.0, y: to.1 }, b, 1, flags);
+            ok
+        });
         if ok { Ok(()) } else { Err("macOS didn't take the drag".into()) }
     }
 
@@ -508,7 +681,7 @@ impl Os {
     pub fn wheel(&self, x: f64, y: f64, dir: ScrollDir, amount: u32) -> Result<(), String> {
         self.ready()?;
         let at = CGPoint { x, y };
-        let mut ok = ffi::post_mouse(ffi::MOUSE_MOVED, at, 0, 0);
+        let mut ok = ffi::post_mouse(ffi::MOUSE_MOVED, at, 0, 0, 0);
         let (v, h) = match dir {
             ScrollDir::Up => (3, 0),
             ScrollDir::Down => (-3, 0),
@@ -559,17 +732,58 @@ impl Os {
     pub fn press_combo(&self, combo: &Combo) -> Result<(), String> {
         self.ready()?;
         let key = mac_key(combo.key).ok_or("that key has no Mac key code")?;
-        let flags = combo.mods.iter().fold(0u64, |f, m| {
-            f | match m {
-                Mod::Meta => 0x10_0000,
-                Mod::Shift => 0x2_0000,
-                Mod::Ctrl => 0x4_0000,
-                Mod::Alt => 0x8_0000,
-            }
+        let ok = holding(&combo.mods, |flags| {
+            ffi::post_key(key, true, flags, None) & ffi::post_key(key, false, flags, None)
         });
-        let ok = ffi::post_key(key, true, flags, None) & ffi::post_key(key, false, flags, None);
         std::thread::sleep(Duration::from_millis(10));
         if ok { Ok(()) } else { Err("macOS didn't take the key press".into()) }
+    }
+
+    /// One half of a key press, for a key that's held.
+    pub fn key_down(&self, combo: &Combo, down: bool) -> Result<(), String> {
+        self.ready()?;
+        let key = mac_key(combo.key).ok_or("that key has no Mac key code")?;
+        let press = || ffi::post_key(key, down, flags(&combo.mods), None);
+        let ok = if down { modifiers(&combo.mods, true) & press() } else { press() & modifiers(&combo.mods, false) };
+        if ok { Ok(()) } else { Err("macOS didn't take the key press".into()) }
+    }
+
+    /// Picks an item in the app's own menu bar, without opening the menus.
+    /// `names` goes from the menu to the item.
+    pub fn menu(&self, window: &Window, names: &[String]) -> Result<(), String> {
+        self.ready()?;
+        let app = Ax::application(window.pid as i32).ok_or("couldn't reach the app")?;
+        let title = |item: &Ax| text(&item.attr("AXTitle").ok().flatten());
+        let children = |el: &Ax| -> Vec<Ax> {
+            let list = el.attr("AXChildren").ok().flatten().and_then(|c| c.array()).unwrap_or_default();
+            list.into_iter().filter(Cf::is_ax_element).map(Ax).collect()
+        };
+        let mut level = app.attr("AXMenuBar").ok().flatten().filter(Cf::is_ax_element).map(Ax);
+        let mut found: Option<Ax> = None;
+        for name in names {
+            let items = level.as_ref().map(children).unwrap_or_default();
+            let titles: Vec<String> = items.iter().map(title).collect();
+            let nth = targets::menu_item(&titles, name).ok_or_else(|| {
+                let there: Vec<&str> = titles.iter().map(String::as_str).filter(|t| !t.is_empty()).take(40).collect();
+                format!("There's no \"{name}\" there. The menu has: {}.", there.join(", "))
+            })?;
+            let item = items.into_iter().nth(nth).ok_or("the menu changed")?;
+            level = children(&item).into_iter().next();
+            found = Some(item);
+        }
+        let item = found.ok_or("path is required")?;
+        if level.is_some() {
+            let inside: Vec<String> =
+                level.iter().flat_map(children).map(|i| title(&i)).filter(|t| !t.is_empty()).take(40).collect();
+            return Err(format!("That's a menu, not an item. It has: {}.", inside.join(", ")));
+        }
+        if item.attr("AXEnabled").ok().flatten().and_then(|v| v.boolean()) == Some(false) {
+            return Err("That menu item is greyed out right now.".into());
+        }
+        match item.perform("AXPress") {
+            ffi::AX_SUCCESS => Ok(()),
+            err => Err(ax_error(err)),
+        }
     }
 
     pub fn modifiers_down(&self) -> bool {
@@ -684,6 +898,64 @@ fn find_app_bundle(name: &str, dirs: &[String], list: impl Fn(&str) -> Vec<Strin
         list(dir).into_iter().find(|entry| entry.to_lowercase() == want).map(|entry| Installed {
             label: entry.trim_end_matches(".app").to_string(),
             path: format!("{dir}/{entry}"),
+        })
+    })
+}
+
+/// Presses the modifiers in order, or lets go of them in reverse. Real presses,
+/// not only flags on the event: macOS otherwise still counts Cmd as held after
+/// Cmd+A, and games only see keys that go down.
+fn modifiers(mods: &[Mod], down: bool) -> bool {
+    let press = |n: usize| {
+        let held = if down { n + 1 } else { n };
+        ffi::post_key(mod_key(mods[n]), down, flags(&mods[..held]), None)
+    };
+    if down { (0..mods.len()).all(press) } else { (0..mods.len()).rev().fold(true, |ok, n| press(n) & ok) }
+}
+
+/// Runs `act` with the modifiers held, and always lets go of them.
+fn holding(mods: &[Mod], act: impl FnOnce(u64) -> bool) -> bool {
+    let done = modifiers(mods, true) && act(flags(mods));
+    modifiers(mods, false) & done
+}
+
+fn mod_key(m: Mod) -> u16 {
+    match m {
+        Mod::Meta => 55,
+        Mod::Shift => 56,
+        Mod::Alt => 58,
+        Mod::Ctrl => 59,
+    }
+}
+
+/// Down, dragged, up, and the button's number.
+fn mouse(button: Button) -> (u32, u32, u32, u32) {
+    match button {
+        Button::Left => (ffi::MOUSE_LEFT_DOWN, ffi::MOUSE_LEFT_DRAGGED, ffi::MOUSE_LEFT_UP, 0),
+        Button::Right => (ffi::MOUSE_RIGHT_DOWN, ffi::MOUSE_RIGHT_DRAGGED, ffi::MOUSE_RIGHT_UP, 1),
+        Button::Middle => (ffi::MOUSE_OTHER_DOWN, ffi::MOUSE_OTHER_DRAGGED, ffi::MOUSE_OTHER_UP, 2),
+    }
+}
+
+/// The app's frontmost window from macOS' own list (or the one with that
+/// `number`), for an app that has none to show in Accessibility.
+fn bare_window(app: Ax, pid: u32, number: Option<u32>) -> Option<Window> {
+    let (number_key, pid_key, owner_key, layer_key, bounds_key, _) = ffi::keys();
+    ffi::window_list().iter().find_map(|w| {
+        let its = w.get(number_key)?.number()? as u32;
+        let normal = w.get(layer_key)?.number()? == 0.0 && w.get(pid_key)?.number()? as u32 == pid;
+        let b = w.get(bounds_key)?.rect_from_dict()?;
+        // Smaller ones are tooltips and helpers.
+        let sized = b.size.width >= 200.0 && b.size.height >= 150.0;
+        let app_name = w.get(owner_key).and_then(|o| o.string()).unwrap_or_else(|| format!("app {pid}"));
+        (normal && sized && number.is_none_or(|n| n == its)).then(|| Window {
+            pid,
+            title: app_name.clone(),
+            app: app_name,
+            rect: Rect::new(b.origin.x, b.origin.y, b.size.width, b.size.height),
+            ax: app.clone(),
+            number: Some(its),
+            bare: true,
         })
     })
 }

@@ -161,3 +161,102 @@ mod capturing {
         ));
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+mod keys {
+    use super::super::other::{Heard, Keys, Slot};
+    use handy_keys::{Hotkey, Key, KeyEvent, Modifiers};
+
+    fn likhs_defaults() -> Keys {
+        let mut keys = Keys::default();
+        for (slot, binding) in [
+            (Slot::Shortcut, super::Binding::default()),
+            (Slot::Action, super::ACTION_KEY),
+            (Slot::PasteLast, super::PASTE_LAST),
+        ] {
+            keys.put(slot, Some(String::from(binding).parse().expect("handy-keys reads likh's names")));
+        }
+        keys
+    }
+
+    fn event(modifiers: Modifiers, key: Key, is_key_down: bool) -> KeyEvent {
+        KeyEvent { modifiers, key: Some(key), is_key_down, changed_modifier: None }
+    }
+
+    fn down(modifiers: Modifiers, key: Key) -> KeyEvent {
+        event(modifiers, key, true)
+    }
+
+    fn up(modifiers: Modifiers, key: Key) -> KeyEvent {
+        event(modifiers, key, false)
+    }
+
+    const CTRL: Modifiers = Modifiers::CTRL_LEFT;
+    const NONE: Modifiers = Modifiers::empty();
+
+    #[test]
+    fn a_held_shortcut_presses_once_and_releases_once() {
+        let mut keys = likhs_defaults();
+        assert_eq!(keys.hear(&down(CTRL, Key::Space)), [Heard::Pressed(Slot::Shortcut)]);
+        assert_eq!(keys.hear(&down(CTRL, Key::Space)), [], "the key repeating");
+        // Ctrl came up first; Space still ends it.
+        assert_eq!(keys.hear(&up(NONE, Key::Space)), [Heard::Released(Slot::Shortcut)]);
+        assert_eq!(keys.hear(&down(NONE, Key::Space)), [], "typing a space");
+    }
+
+    #[test]
+    fn letting_go_of_shift_first_doesnt_turn_live_into_a_dictation() {
+        let mut keys = likhs_defaults();
+        assert_eq!(keys.hear(&down(CTRL | Modifiers::SHIFT_LEFT, Key::Space)), [Heard::Pressed(Slot::Action)]);
+        assert_eq!(keys.hear(&down(CTRL, Key::Space)), []);
+        assert_eq!(keys.hear(&up(CTRL, Key::Space)), [Heard::Released(Slot::Action)]);
+    }
+
+    #[test]
+    fn a_held_key_types_nothing_whichever_modifier_comes_up_first() {
+        let space = Hotkey { modifiers: NONE, key: Some(Key::Space) };
+        let mut keys = likhs_defaults();
+        assert!(!keys.blocked().contains(&space), "a plain space is the app's");
+        keys.hear(&down(CTRL, Key::Space));
+        assert!(keys.blocked().contains(&space));
+        keys.hear(&up(NONE, Key::Space));
+        assert!(!keys.blocked().contains(&space));
+    }
+
+    #[test]
+    fn function_keys_work_though_macos_adds_fn_to_them() {
+        let mut keys = Keys::default();
+        keys.put(Slot::Shortcut, Some("F8".parse().expect("a key")));
+        assert_eq!(keys.hear(&down(Modifiers::FN, Key::F8)), [Heard::Pressed(Slot::Shortcut)]);
+        assert!(keys.blocked().contains(&Hotkey { modifiers: Modifiers::FN, key: Some(Key::F8) }));
+    }
+
+    #[test]
+    fn esc_is_heard_while_the_shortcut_is_held_and_never_taken() {
+        let mut keys = likhs_defaults();
+        keys.hear(&down(CTRL, Key::Space));
+        assert_eq!(keys.hear(&down(CTRL, Key::Escape)), [Heard::Escape]);
+        assert!(keys.blocked().iter().all(|hotkey| hotkey.key != Some(Key::Escape)));
+    }
+
+    #[test]
+    fn keys_picked_in_the_window_start_nothing_until_pressed_again() {
+        let mut keys = likhs_defaults();
+        keys.paused = true;
+        assert!(keys.blocked().is_empty(), "the window must see them to pick them");
+        assert_eq!(keys.hear(&down(Modifiers::OPT_LEFT, Key::D)), []);
+        keys.put(Slot::Shortcut, Some("Option+D".parse().expect("a shortcut")));
+        keys.paused = false;
+        assert_eq!(keys.hear(&down(Modifiers::OPT_LEFT, Key::D)), [], "still held from picking it");
+        assert_eq!(keys.hear(&up(NONE, Key::D)), []);
+        assert_eq!(keys.hear(&down(Modifiers::OPT_LEFT, Key::D)), [Heard::Pressed(Slot::Shortcut)]);
+    }
+
+    #[test]
+    fn a_slot_turned_off_gives_its_keys_back() {
+        let mut keys = likhs_defaults();
+        keys.put(Slot::PasteLast, None);
+        assert_eq!(keys.hear(&down(Modifiers::OPT_LEFT | Modifiers::SHIFT_LEFT, Key::Z)), []);
+        assert!(keys.blocked().iter().all(|hotkey| hotkey.key != Some(Key::Z)));
+    }
+}

@@ -464,6 +464,8 @@ fn run(dictation: Sender<Input>, triggers: Triggers) {
                 // SAFETY: a thread timer (no window); WM_TIMER comes back to this loop.
                 timer = unsafe { SetTimer(None, 0, POLL_MS, None) };
             }
+            // likh pressed it in the app in front.
+            WM_HOTKEY if hotkey == ESCAPE && likh_desktop::escape_was_ours() => {}
             WM_HOTKEY if hotkey == ESCAPE => {
                 let _ = dictation.send(Input::Cancel);
             }

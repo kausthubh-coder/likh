@@ -36,7 +36,7 @@ pub fn rules(options: Options) -> String {
         prompt.push_str(" For T3 Code use t3 tools directly, even if the app isn't visible. List briefly first. Read only relevant recent messages. Identify the project and machine. Use codex or claude tools for standalone sessions. Never start a duplicate turn after an uncertain result.");
     }
     if options.desktop {
-        prompt.push_str(" For apps and the browser use desktop_do, and act as soon as you know what is wanted: the person may still be talking. Put every step you can foresee in one call, naming controls by what they say on screen, and only look first when you can't name them. The result says what changed: check that it did what was meant before saying it's done, and never guess coordinates or repeat a step that failed. If it stopped partway, carry on from there. Likh does short commands like scroll down, go back or open an app by itself; asking for one again is harmless. To send a message to one person, put the name the user said in to. To check or use an app behind the others, name it in desktop_observe; bring it forward only if the user wants to see it or its own controls can't do the step. Take a screenshot only if the controls don't answer it.");
+        prompt.push_str(" For apps and the browser use desktop_do, and act as soon as you know what is wanted: the person may still be talking. Put every step you can foresee in one call, naming controls by what they say on screen, and only look first when you can't name them. Don't ask whether to go ahead: likh asks by itself where it's needed. Know the app: its keyboard shortcuts and menu paths are quicker and surer than hunting for buttons, in editors, music apps, 3D editors and browsers alike. The result says what changed: check that it did what was meant before saying it's done, and don't repeat a step that failed the same way. If it stopped partway, carry on from there. Likh does short commands like scroll down, go back or open an app by itself; asking for one again is harmless. To send a message to one person, put the name the user said in to. To check or use an app behind the others, name it in desktop_observe; bring it forward only if the user wants to see it or its own controls can't do the step. A game, 3D editor or canvas shows itself in a picture: click what you see there with picture: true and x,y in it. Otherwise never guess coordinates, and take a screenshot only if the controls don't answer it.");
     }
     if options.visuals {
         prompt.push_str(" When asked to point, draw, create a UI, or show a model, delegate to show. Use the desktop tool's screen coordinates. Describe what you are pointing at in one sentence. A card can have choices or bars. Use custom colored 3D parts for any object, or switch for a keyboard switch. Do not send an image back to inspect your own drawing.");
@@ -77,6 +77,11 @@ impl Call {
     }
 }
 
+enum Work {
+    /// The app in front gets its controls ready.
+    Warm,
+    Job(Job),
+}
 enum Job {
     Check(Call),
     /// The person said yes, and how.
@@ -93,7 +98,7 @@ pub enum Reply {
 }
 
 pub struct Worker {
-    jobs: Sender<Job>,
+    jobs: Sender<Work>,
     pub replies: Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
 }
@@ -108,10 +113,19 @@ impl Worker {
             .name("likh-tools".into())
             .spawn(move || {
                 let mut backend = Backend::new(options, end.clone());
-                while let Ok(job) = queue.recv() {
+                while let Ok(work) = queue.recv() {
                     if end.load(Ordering::Acquire) {
                         break;
                     }
+                    let job = match work {
+                        Work::Job(job) => job,
+                        Work::Warm => {
+                            if let Some(desktop) = &backend.desktop {
+                                desktop.warm();
+                            }
+                            continue;
+                        }
+                    };
                     let reply = backend.handle(job, &end, &results);
                     if results.send(reply).is_err() {
                         break;
@@ -132,16 +146,20 @@ impl Worker {
         self.cancelled.clone()
     }
 
+    pub fn warm(&self) {
+        let _ = self.jobs.send(Work::Warm);
+    }
+
     pub fn skip(&self, call: Call, why: String) {
-        let _ = self.jobs.send(Job::Skip(call, why));
+        let _ = self.jobs.send(Work::Job(Job::Skip(call, why)));
     }
 
     pub fn submit(&self, call: Call, yes: Option<Yes>) -> Result<(), String> {
         self.jobs
-            .send(match yes {
+            .send(Work::Job(match yes {
                 Some(yes) => Job::Apply(call, yes),
                 None => Job::Check(call),
-            })
+            }))
             .map_err(|_| "Local tools closed".into())
     }
 }
@@ -172,7 +190,10 @@ impl Backend {
                 sessions
             }
         });
-        let desktop = options.desktop.then(|| likh_desktop::Desktop::new().with_cancellation(cancel));
+        let desktop = options.desktop.then(|| {
+            let paste = |text: &str| crate::paste::paste(text).map(crate::paste::Restore::finish);
+            likh_desktop::Desktop::new().with_cancellation(cancel).with_paste(paste)
+        });
         Self { sessions, desktop, run: None }
     }
 

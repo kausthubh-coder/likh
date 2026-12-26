@@ -82,6 +82,7 @@ fn what_you_save_is_what_you_load() {
         live_desktop: false,
         live_sessions: false,
         live_visuals: true,
+        live_model: LiveModel::Luna,
         mode: Mode::Tap,
         engine: Engine::Groq,
         microphone: Some(crate::microphone::Choice {
@@ -107,6 +108,7 @@ fn what_you_save_is_what_you_load() {
     let file = std::fs::read_to_string(&path).expect("read");
     assert!(file.contains(&format!("\"shortcut\": \"Ctrl+{}+D\"", crate::hotkey::ALT)));
     assert!(file.contains("\"engine\": \"groq\""));
+    assert!(file.contains("\"live_model\": \"luna\""));
     assert!(file.contains("\"silence_stop\": \"10s\""));
     assert!(file.contains("\"mouse\": \"forward\""));
     assert!(file.contains("\"cleanup\": true"));

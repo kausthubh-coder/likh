@@ -93,6 +93,7 @@ unsafe extern "C" {
     fn AXUIElementIsAttributeSettable(el: Ref, attr: Ref, out: *mut u8) -> i32;
     fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
     fn AXUIElementCopyActionNames(el: Ref, out: *mut Ref) -> i32;
+    fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
     fn AXUIElementGetPid(el: Ref, out: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(el: Ref, seconds: f32) -> i32;
     fn AXUIElementGetTypeID() -> usize;
@@ -119,6 +120,7 @@ unsafe extern "C" {
     fn CGImageGetDataProvider(image: Ref) -> Ref;
     fn CGDataProviderCopyData(provider: Ref) -> Ref;
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGEventCreateMouseEvent(source: Ref, kind: u32, at: CGPoint, button: u32) -> Ref;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
     fn CGEventKeyboardSetUnicodeString(event: Ref, len: usize, text: *const u16);
@@ -136,6 +138,11 @@ unsafe extern "C" {
     pub static kCGWindowLayer: Ref;
     pub static kCGWindowBounds: Ref;
     pub static kCGWindowAlpha: Ref;
+}
+
+// In libSystem, which every program links.
+unsafe extern "C" {
+    fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -435,6 +442,14 @@ impl Ax {
         Cf::owned(out).and_then(|a| a.array()).unwrap_or_default().iter().filter_map(Cf::string).collect()
     }
 
+    /// What a click there would reach, asked of the system-wide element.
+    pub fn at(&self, x: f64, y: f64) -> Option<Ax> {
+        let mut out: Ref = ptr::null();
+        // SAFETY: valid element; on success out is a +1 element.
+        let err = unsafe { AXUIElementCopyElementAtPosition(self.0.ptr(), x as f32, y as f32, &mut out) };
+        if err == AX_SUCCESS { Cf::owned(out).map(Ax) } else { None }
+    }
+
     pub fn pid(&self) -> Option<u32> {
         let mut pid: i32 = 0;
         // SAFETY: writes one pid_t.
@@ -506,6 +521,23 @@ pub fn screen_capture_allowed() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+/// Shows macOS' own prompt the first time, and lists likh in System Settings.
+/// After that it does nothing.
+pub fn request_screen_capture() {
+    // SAFETY: no arguments.
+    unsafe { CGRequestScreenCaptureAccess() };
+}
+
+/// The program file a process runs.
+pub fn program_path(pid: u32) -> Option<String> {
+    let mut buffer = [0u8; 4096];
+    // SAFETY: the buffer is as long as the size given; the call returns how
+    // many bytes it wrote, 0 or less when the process is gone.
+    let len = unsafe { proc_pidpath(i32::try_from(pid).ok()?, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let bytes = buffer.get(..usize::try_from(len).ok()?).filter(|b| !b.is_empty())?;
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
 pub struct Bitmap {
     pub w: usize,
     pub h: usize,
@@ -561,16 +593,18 @@ pub const MOUSE_RIGHT_DOWN: u32 = 3;
 pub const MOUSE_RIGHT_UP: u32 = 4;
 pub const MOUSE_MOVED: u32 = 5;
 pub const MOUSE_LEFT_DRAGGED: u32 = 6;
+pub const MOUSE_RIGHT_DRAGGED: u32 = 7;
 pub const MOUSE_OTHER_DOWN: u32 = 25;
 pub const MOUSE_OTHER_UP: u32 = 26;
+pub const MOUSE_OTHER_DRAGGED: u32 = 27;
 
-pub fn post_mouse(kind: u32, at: CGPoint, button: u32, clicks: i64) -> bool {
+pub fn post_mouse(kind: u32, at: CGPoint, button: u32, clicks: i64, flags: u64) -> bool {
     // SAFETY: a null source is allowed; the event is +1 and released after posting.
     unsafe {
         let Some(event) = Cf::owned(CGEventCreateMouseEvent(ptr::null(), kind, at, button)) else {
             return false;
         };
-        CGEventSetFlags(event.ptr(), 0);
+        CGEventSetFlags(event.ptr(), flags);
         if clicks > 0 {
             CGEventSetIntegerValueField(event.ptr(), FIELD_CLICK_STATE, clicks);
         }

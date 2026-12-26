@@ -48,7 +48,7 @@ use serde_json::{Map, Value, json};
 pub use consent::{Said, doubts, takes_back};
 pub use geometry::Rect;
 use geometry::{Display, display_for, point_to_native, to_logical};
-use policy::{Combo, KeyVerdict, Platform};
+use policy::{Combo, KeyVerdict, Mod, Platform};
 pub use run::{Ask, Note, Run, Turn, Yes};
 use takeover::InputWatch;
 use targets::{Snapshot, clip};
@@ -109,15 +109,52 @@ const SETTLE_QUIET: Duration = Duration::from_millis(90);
 const PRESS_LIMIT: Duration = Duration::from_millis(700);
 /// The same for typing, scrolling and settings, which show at once.
 const EDIT_LIMIT: Duration = Duration::from_millis(250);
+/// Fewer named controls than this say too little about a window to work from,
+/// so a picture goes along with the list.
+const THIN: usize = 8;
+/// The longest a key is held down in one step.
+const HOLD_LIMIT: f64 = 10.0;
 /// The app gets at most this long to hold still, longer while it says it's loading.
 const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
 const LOADING_LIMIT: Duration = Duration::from_millis(4000);
 /// How long a link or an open app may take to come to the front, and a new app to start.
 const LINK_LIMIT: Duration = Duration::from_millis(3000);
 const LAUNCH_LIMIT: Duration = Duration::from_millis(8000);
+/// How long a field may take to get the keyboard once it's asked.
+const FOCUS_LIMIT: Duration = Duration::from_millis(400);
 /// Text fields whose text one look reads: a round trip each.
 const VALUES_READ: usize = 40;
 const LOCKED: &str = "The screen is locked. Nothing was read or done. Unlock it, then ask again.";
+
+/// When likh last pressed Esc itself. The system reports it back to likh like
+/// anyone's, and Esc is also how a person ends the call.
+static OWN_ESCAPE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// How long after pressing it an Esc that arrives is still likh's own.
+const ESCAPE_ECHO: Duration = Duration::from_millis(300);
+
+fn note_escape(combo: &Combo) {
+    if combo.key == policy::Key::Escape {
+        *OWN_ESCAPE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+}
+
+/// The Esc that just arrived is one likh pressed in the app in front.
+pub fn escape_was_ours() -> bool {
+    OWN_ESCAPE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < ESCAPE_ECHO)
+}
+
+/// May likh see other apps' windows, not only their controls? macOS keeps
+/// that behind the Screen Recording permission.
+pub fn pictures_allowed() -> bool {
+    os::pictures_allowed()
+}
+
+/// Has macOS ask for that permission. It asks once; after that the person
+/// changes it in System Settings.
+pub fn ask_for_pictures() {
+    os::ask_for_pictures();
+}
 
 /// The lock screen (on Windows also the sign-in screen or a UAC prompt) has
 /// the keyboard and mouse: nothing on the desktop is the person's to act on.
@@ -158,6 +195,40 @@ struct Guards {
     input: bool,
 }
 
+/// The last picture the model was given, so it can say where to click in the
+/// picture's own pixels instead of working out the screen's.
+struct Shot {
+    window: os::Window,
+    /// What it shows, in logical pixels.
+    area: Rect,
+    /// Logical pixels per picture pixel.
+    per_px: f64,
+}
+
+impl Shot {
+    /// A pixel of it, as a logical point on the screen with the window where it
+    /// is `now`. `unit`: native units per logical one there.
+    fn on_screen(&self, now: &Rect, unit: f64, x: f64, y: f64) -> Result<(f64, f64), String> {
+        let then = &self.window.rect;
+        if (then.w - now.w).abs() > 2.0 || (then.h - now.h).abs() > 2.0 {
+            return Err(
+                "The window changed size since the last picture. Take a new one with desktop_screenshot.".into()
+            );
+        }
+        let (w, h) = (self.area.w / self.per_px, self.area.h / self.per_px);
+        if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+            return Err(format!("({x:.0}, {y:.0}) is outside the picture, which is {w:.0}x{h:.0}."));
+        }
+        Ok((
+            self.area.x + x * self.per_px + (now.x - then.x) / unit,
+            self.area.y + y * self.per_px + (now.y - then.y) / unit,
+        ))
+    }
+}
+
+/// Puts text in the field that has the keyboard, by way of the clipboard.
+pub type Paste = fn(&str) -> Result<(), String>;
+
 /// The last look the model was given: what "changed" is measured from.
 struct Shown {
     window: os::Window,
@@ -169,8 +240,10 @@ pub struct Desktop {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     bound: Option<Bound>,
     shown: Option<Shown>,
-    /// Apps the person let likh take pictures of, until `reset`.
-    pictured: std::collections::HashSet<u32>,
+    shot: Option<Shot>,
+    /// The app's own paste. Without it every line is typed, and an editor
+    /// indents each one again.
+    paste: Option<Paste>,
     /// What likh last typed, and where: a countdown shows it before it's sent.
     draft: Option<(os::Window, String)>,
     /// Likh's last step selected text: typing now would take its place.
@@ -193,7 +266,8 @@ impl Default for Desktop {
 
 enum ClickAt {
     Target(String),
-    Point(f64, f64),
+    /// What the model says is there, if it said.
+    Point(f64, f64, Option<String>),
 }
 
 enum Open {
@@ -208,14 +282,55 @@ enum Setting {
 }
 
 enum Call {
-    Observe { app: Option<String>, query: Option<String>, include_text: bool, max: usize },
-    Screenshot { target: Option<String> },
-    Click { at: ClickAt, button: Button, clicks: u32 },
-    Type { target: Option<String>, text: String, replace: bool },
-    Key { combo: Combo, target: Option<String>, repeat: u32 },
-    Scroll { at: Option<ClickAt>, dir: ScrollDir, amount: u32 },
-    Set { target: String, setting: Setting },
-    Drag { from: ClickAt, to: ClickAt },
+    Observe {
+        app: Option<String>,
+        query: Option<String>,
+        include_text: bool,
+        max: usize,
+    },
+    Screenshot {
+        target: Option<String>,
+    },
+    Click {
+        at: ClickAt,
+        button: Button,
+        clicks: u32,
+        held: Vec<Mod>,
+    },
+    Move {
+        at: ClickAt,
+    },
+    Type {
+        target: Option<String>,
+        text: String,
+        replace: bool,
+    },
+    /// `hold`: keep it down this long, as games and cameras in 3D editors need.
+    Key {
+        combo: Combo,
+        target: Option<String>,
+        repeat: u32,
+        hold: Option<Duration>,
+    },
+    /// An item in the app's own menu bar, from the menu to the item.
+    Menu {
+        path: Vec<String>,
+    },
+    Scroll {
+        at: Option<ClickAt>,
+        dir: ScrollDir,
+        amount: u32,
+    },
+    Set {
+        target: String,
+        setting: Setting,
+    },
+    Drag {
+        from: ClickAt,
+        to: ClickAt,
+        button: Button,
+        held: Vec<Mod>,
+    },
     Open(Open),
 }
 
@@ -232,9 +347,23 @@ fn app_name(name: &str) -> Result<String, String> {
 fn place(m: &Map<String, Value>, target: &str, x: &str, y: &str) -> Result<ClickAt, String> {
     match (opt_str(m, target)?, opt_num(m, x)?, opt_num(m, y)?) {
         (Some(t), None, None) => Ok(ClickAt::Target(t)),
-        (None, Some(x), Some(y)) => Ok(ClickAt::Point(x, y)),
+        (there, Some(x), Some(y)) => Ok(ClickAt::Point(x, y, there)),
         _ => Err(format!("give either {target}, or both {x} and {y}")),
     }
+}
+
+fn button(m: &Map<String, Value>) -> Result<Button, String> {
+    match opt_str(m, "button")?.as_deref() {
+        None | Some("left") => Ok(Button::Left),
+        Some("right") => Ok(Button::Right),
+        Some("middle") => Ok(Button::Middle),
+        Some(other) => Err(format!("button \"{other}\" isn't left, right or middle")),
+    }
+}
+
+/// Keys held while the mouse does something.
+fn held(m: &Map<String, Value>) -> Result<Vec<Mod>, String> {
+    opt_str(m, "keys")?.map_or(Ok(Vec::new()), |keys| policy::parse_held(&keys))
 }
 
 fn args_object<'a>(args: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>, String> {
@@ -304,15 +433,23 @@ impl Call {
                 Call::Screenshot { target: opt_str(m, "target")? }
             }
             "desktop_click" => {
-                let m = args_object(args, &["target", "x", "y", "button", "clicks"])?;
+                let m = args_object(args, &["target", "x", "y", "button", "clicks", "keys"])?;
                 let at = place(m, "target", "x", "y")?;
-                let button = match opt_str(m, "button")?.as_deref() {
-                    None | Some("left") => Button::Left,
-                    Some("right") => Button::Right,
-                    Some("middle") => Button::Middle,
-                    Some(other) => return Err(format!("button \"{other}\" isn't left, right or middle")),
-                };
-                Call::Click { at, button, clicks: opt_int(m, "clicks", 1, 3)? as u32 }
+                Call::Click { at, button: button(m)?, clicks: opt_int(m, "clicks", 1, 3)? as u32, held: held(m)? }
+            }
+            "desktop_menu" => {
+                let m = args_object(args, &["path"])?;
+                let path = opt_str(m, "path")?.ok_or("path is required, like \"File > Export\"")?;
+                let path: Vec<String> =
+                    path.split('>').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect();
+                if path.len() < 2 {
+                    return Err("path goes from the menu to the item, like \"File > Export\"".into());
+                }
+                Call::Menu { path }
+            }
+            "desktop_move" => {
+                let m = args_object(args, &["target", "x", "y"])?;
+                Call::Move { at: place(m, "target", "x", "y")? }
             }
             "desktop_type" => {
                 let m = args_object(args, &["target", "text", "replace"])?;
@@ -321,12 +458,18 @@ impl Call {
                 Call::Type { target: opt_str(m, "target")?, text, replace: opt_bool(m, "replace")? }
             }
             "desktop_key" => {
-                let m = args_object(args, &["keys", "target", "repeat"])?;
+                let m = args_object(args, &["keys", "target", "repeat", "seconds"])?;
                 let keys = opt_str(m, "keys")?.ok_or("keys is required")?;
+                let hold = match opt_num(m, "seconds")? {
+                    None => None,
+                    Some(s) if s > 0.0 && s <= HOLD_LIMIT => Some(Duration::from_secs_f64(s)),
+                    Some(_) => return Err(format!("seconds must be more than 0 and at most {HOLD_LIMIT}")),
+                };
                 Call::Key {
                     combo: policy::parse_combo(&keys)?,
                     target: opt_str(m, "target")?,
                     repeat: opt_int(m, "repeat", 1, 20)? as u32,
+                    hold,
                 }
             }
             "desktop_scroll" => {
@@ -355,8 +498,13 @@ impl Call {
                 Call::Set { target, setting }
             }
             "desktop_drag" => {
-                let m = args_object(args, &["target", "x", "y", "to_target", "to_x", "to_y"])?;
-                Call::Drag { from: place(m, "target", "x", "y")?, to: place(m, "to_target", "to_x", "to_y")? }
+                let m = args_object(args, &["target", "x", "y", "to_target", "to_x", "to_y", "button", "keys"])?;
+                Call::Drag {
+                    from: place(m, "target", "x", "y")?,
+                    to: place(m, "to_target", "to_x", "to_y")?,
+                    button: button(m)?,
+                    held: held(m)?,
+                }
             }
             "desktop_open" => {
                 let m = args_object(args, &["app", "url"])?;
@@ -424,6 +572,11 @@ fn in_front(b: &Bound) -> Result<(), String> {
     Ok(())
 }
 
+/// A window whose controls say next to nothing about what's in it.
+fn thin(b: &Bound) -> bool {
+    b.targets.iter().filter(|t| !t.snap.name.trim().is_empty()).take(THIN).count() < THIN
+}
+
 impl Desktop {
     /// Cheap: no OS calls until the first `execute` or `approval`.
     pub fn new() -> Self {
@@ -432,7 +585,8 @@ impl Desktop {
             cancelled: Default::default(),
             bound: None,
             shown: None,
-            pictured: Default::default(),
+            shot: None,
+            paste: None,
             draft: None,
             selected: false,
             watch: InputWatch::default(),
@@ -472,11 +626,26 @@ impl Desktop {
     pub fn reset(&mut self) {
         self.bound = None;
         self.shown = None;
-        self.pictured.clear();
+        self.shot = None;
         self.draft = None;
         self.selected = false;
         self.watch.reset();
         self.pending.set(None);
+        self.os.rest();
+    }
+
+    /// Several lines at once go in through this instead of the keyboard.
+    pub fn with_paste(mut self, paste: Paste) -> Self {
+        self.paste = Some(paste);
+        self
+    }
+
+    /// The person is talking, so the app in front is about to be read: have it
+    /// get its controls ready now. Nothing is read, and nothing leaves likh.
+    pub fn warm(&self) {
+        if self.check_live().is_ok() && self.check_unlocked().is_ok() {
+            self.os.warm();
+        }
     }
 
     /// A target from the last look, with its logical rect, for the overlay.
@@ -522,11 +691,11 @@ impl Desktop {
         self.check_unlocked().ok()?;
         let bound = self.bound().ok()?;
         let (from, to) = match Call::parse(name, args).ok()? {
-            Call::Click { at, .. } | Call::Scroll { at: Some(at), .. } => (None, at),
+            Call::Click { at, .. } | Call::Move { at } | Call::Scroll { at: Some(at), .. } => (None, at),
             Call::Type { target: Some(id), .. } | Call::Key { target: Some(id), .. } | Call::Set { target: id, .. } => {
                 (None, ClickAt::Target(id))
             }
-            Call::Drag { from, to } => (Some(from), to),
+            Call::Drag { from, to, .. } => (Some(from), to),
             _ => return None,
         };
         let point = |at: &ClickAt| self.place_native(bound, at).ok().map(|(x, y, _)| (x, y));
@@ -586,7 +755,7 @@ impl Desktop {
             Call::Screenshot { target } => self.screenshot(target.as_deref()),
             call => {
                 let done = self.act(call, false)?;
-                Ok(self.report(done))
+                Ok(self.report_seen(done))
             }
         }
     }
@@ -611,7 +780,10 @@ impl Desktop {
     /// Do one step and look again, quietly. `more`: another step follows, and
     /// it waits for its own control, so don't wait long for a change here.
     fn act(&mut self, call: Call, more: bool) -> Result<String, String> {
-        let press = if more { EDIT_LIMIT } else { PRESS_LIMIT };
+        // A game engine's viewport never says in its controls what changed, so
+        // a long wait for them only costs time.
+        let press = if more || self.bound.as_ref().is_some_and(thin) { EDIT_LIMIT } else { PRESS_LIMIT };
+        let edit = EDIT_LIMIT;
         let selects = match &call {
             Call::Click { clicks, .. } => *clicks > 1,
             Call::Drag { .. } => true,
@@ -624,12 +796,14 @@ impl Desktop {
         };
         let (done, patience) = match call {
             Call::Observe { .. } | Call::Screenshot { .. } => return Err("that only looks".into()),
-            Call::Click { at, button, clicks } => (self.click(at, button, clicks)?, press),
-            Call::Type { target, text, replace } => (self.type_text(target.as_deref(), &text, replace)?, EDIT_LIMIT),
-            Call::Key { combo, target, repeat } => (self.key(&combo, target.as_deref(), repeat)?, press),
-            Call::Scroll { at, dir, amount } => (self.scroll(at.as_ref(), dir, amount)?, EDIT_LIMIT),
-            Call::Set { target, setting } => (self.set(&target, &setting)?, EDIT_LIMIT),
-            Call::Drag { from, to } => (self.drag(&from, &to)?, press),
+            Call::Click { at, button, clicks, held } => (self.click(at, button, clicks, &held)?, press),
+            Call::Move { at } => (self.hover(&at)?, edit),
+            Call::Menu { path } => (self.menu(&path)?, press),
+            Call::Type { target, text, replace } => (self.type_text(target.as_deref(), &text, replace)?, edit),
+            Call::Key { combo, target, repeat, hold } => (self.key(&combo, target.as_deref(), repeat, hold)?, press),
+            Call::Scroll { at, dir, amount } => (self.scroll(at.as_ref(), dir, amount)?, edit),
+            Call::Set { target, setting } => (self.set(&target, &setting)?, edit),
+            Call::Drag { from, to, button, held } => (self.drag(&from, &to, button, &held)?, press),
             Call::Open(open) => (self.open(open, more)?, PRESS_LIMIT),
         };
         self.selected = selects;
@@ -730,6 +904,11 @@ impl Desktop {
     }
 
     fn no_held_keys(&self) -> Result<(), String> {
+        // Someone letting go of a shortcut, or likh's own last key still arriving.
+        let started = Instant::now();
+        while self.os.modifiers_down() && started.elapsed() < Duration::from_millis(400) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         if self.os.modifiers_down() {
             return Err("A modifier key (Ctrl, Alt, Shift, Cmd or Win) is held down. Let go and ask again.".into());
         }
@@ -762,8 +941,7 @@ impl Desktop {
     /// look saw there (the page may have moved), and its name does no harm.
     fn is_harmless(&self, bound: &Bound, t: &Target, clicks: u32) -> bool {
         self.live_target(bound, &t.id).is_ok_and(|(_, now)| {
-            !now.name.trim().is_empty()
-                && policy::risky_word(&now.name).is_none()
+            policy::asks_first(&now.name, &bound.window.app).is_none()
                 && !(clicks == 2 && policy::is_file_manager(&bound.window.app))
                 && !policy::is_shell_program(&bound.window.app)
         })
@@ -808,17 +986,25 @@ impl Desktop {
                     }
                     None => "its window".into(),
                 };
-                (!self.pictured.contains(&window.pid)).then(|| {
-                    format!(
-                        "Let likh see a picture of {} in {} “{}”, and take more of {} during this call?",
-                        what,
-                        app_label(&window),
-                        clip(&window.title, 60),
-                        app_label(&window)
-                    )
-                })
+                policy::keeps_secrets(&window.app)
+                    .then(|| format!("Let likh see a picture of {what} in {}?", app_label(&window)))
             }
-            Call::Click { at, button, clicks } => {
+            Call::Move { at } => {
+                let bound = self.guard()?;
+                in_front(bound)?;
+                let (x, y, _) = self.place_native(bound, at)?;
+                self.point_in_window(bound, x, y)?;
+                None
+            }
+            Call::Menu { path } => {
+                let bound = self.guard()?;
+                in_front(bound)?;
+                let item = path.last().map(String::as_str).unwrap_or_default();
+                let ask = policy::asks_first(item, &bound.window.app).is_some()
+                    || policy::is_shell_program(&bound.window.app);
+                ask.then(|| format!("Choose {} in {}?", quoted(&path.join(" > ")), app_label(&bound.window)))
+            }
+            Call::Click { at, button, clicks, .. } => {
                 let bound = self.guard()?;
                 let how = match (button, clicks) {
                     (Button::Right, _) => "Right-click",
@@ -830,7 +1016,7 @@ impl Desktop {
                 match at {
                     ClickAt::Target(id) => {
                         let (t, now) = self.live_target(bound, id)?;
-                        let risky = policy::risky_word(&now.name);
+                        let risky = policy::asks_first(&now.name, &bound.window.app);
                         let semantic = *button == Button::Left && *clicks == 1 && self.os.can_press(&t.element);
                         // Pressing a text field only moves the keyboard there.
                         if !semantic || targets::is_text_input(now.role) {
@@ -839,32 +1025,32 @@ impl Desktop {
                         // Opening a file can start a program, and its name may not show which.
                         let opens_files =
                             *button == Button::Left && *clicks == 2 && policy::is_file_manager(&bound.window.app);
-                        // An icon with no name could be anything.
-                        let unnamed = now.name.trim().is_empty() && !targets::is_text_input(now.role);
-                        (risky.is_some()
-                            || unnamed
-                            || opens_files
-                            || bound.behind
-                            || policy::is_shell_program(&bound.window.app))
-                        .then(|| format!("{how} {} in {}?", quoted(&now.name), asked_app(bound)))
+                        (risky.is_some() || opens_files || bound.behind || policy::is_shell_program(&bound.window.app))
+                            .then(|| format!("{how} {} in {}?", quoted(&now.name), asked_app(bound)))
                     }
-                    ClickAt::Point(x, y) => {
+                    ClickAt::Point(x, y, there) => {
                         in_front(bound)?;
                         let (nx, ny) =
                             point_to_native(&bound.displays, *x, *y).ok_or("That point is off every display.")?;
                         self.point_in_window(bound, nx, ny)?;
                         let under = Self::under(bound, nx, ny);
+                        let said =
+                            there.as_deref().filter(|name| policy::asks_first(name, &bound.window.app).is_some());
                         match under {
+                            _ if said.is_some() => Some(format!(
+                                "{how} {} in {}?",
+                                quoted(said.unwrap_or_default()),
+                                app_label(&bound.window)
+                            )),
                             Some(t) if self.is_harmless(bound, t, *clicks) => None,
                             Some(t) => Some(format!(
                                 "{how} {} in {} at ({x:.0}, {y:.0})?",
                                 quoted(&t.snap.name),
                                 app_label(&bound.window)
                             )),
-                            None => Some(format!(
-                                "{how} at ({x:.0}, {y:.0}) in {}? No named control is listed there.",
-                                app_label(&bound.window)
-                            )),
+                            // Nothing to read there: a viewport, a canvas, a timeline.
+                            None => policy::is_shell_program(&bound.window.app)
+                                .then(|| format!("{how} at ({x:.0}, {y:.0}) in {}?", app_label(&bound.window))),
                         }
                     }
                 }
@@ -884,12 +1070,10 @@ impl Desktop {
                                 quoted(&now.name)
                             ));
                         }
-                        // A draft in an empty field takes nothing away. An Enter may send it.
+                        // Undo brings text back. A line that's sent stays sent.
                         let over = *replace || self.selected;
-                        let overwrites = over && !self.os.value(&t.element).is_some_and(|v| v.is_empty());
-                        let ask = overwrites
-                            || bound.behind
-                            || text.contains(['\n', '\t'])
+                        let ask = bound.behind
+                            || self.types_enter(bound, text, &now.name)
                             || policy::risky_word(&now.name).is_some()
                             || policy::is_shell_program(&bound.window.app);
                         ask.then(|| {
@@ -899,27 +1083,12 @@ impl Desktop {
                     }
                     None => {
                         in_front(bound)?;
-                        // Outside a text field, letters are an app's shortcuts.
-                        let focused = self.os.focused()?;
-                        let overwrites = self.selected
-                            && focused.as_ref().is_some_and(|(e, _)| self.os.value(e).is_none_or(|v| !v.is_empty()));
-                        let field = focused.is_some_and(|(_, f)| {
-                            f.pid == bound.window.pid
-                                && targets::is_text_input(f.role)
-                                && policy::risky_word(&f.name).is_none()
-                        });
-                        let ask = !field
-                            || overwrites
-                            || text.contains(['\n', '\t'])
+                        let field = self.os.focused()?.map(|(_, f)| f).filter(|f| f.pid == bound.window.pid);
+                        let name = field.map(|f| f.name).unwrap_or_default();
+                        let ask = self.types_enter(bound, text, &name)
+                            || policy::risky_word(&name).is_some()
                             || policy::is_shell_program(&bound.window.app);
-                        ask.then(|| {
-                            let app = app_label(&bound.window);
-                            if overwrites {
-                                format!("Replace the selected text in {app} with “{preview}”?")
-                            } else {
-                                format!("Type “{preview}” into the focused field in {app}?")
-                            }
-                        })
+                        ask.then(|| format!("Type “{preview}” in {}?", app_label(&bound.window)))
                     }
                 }
             }
@@ -934,7 +1103,14 @@ impl Desktop {
                     self.live_target(bound, id)?;
                 }
                 let runs = verdict == KeyVerdict::Allow
-                    || (policy::is_plain_enter(combo) && target.is_none() && self.searches(bound)?);
+                    || (policy::is_plain_enter(combo) && target.is_none() && self.searches(bound)?)
+                    || !policy::combo_asks(
+                        combo,
+                        p,
+                        combo.key == policy::Key::Enter && self.enter_matters(bound, target.as_deref())?
+                            || consent::is_mail(&bound.window.app),
+                        policy::is_file_manager(&bound.window.app),
+                    );
                 (!runs || policy::is_shell_program(&bound.window.app) && !combo.is_navigation())
                     .then(|| format!("Press {} in {}?", combo.label(p), app_label(&bound.window)))
             }
@@ -942,18 +1118,21 @@ impl Desktop {
                 let bound = self.guard()?;
                 let (_, now) = self.live_target(bound, target)?;
                 let what = Self::setting_check(&now, setting)?;
-                (bound.behind || policy::risky_word(&now.name).is_some())
+                (bound.behind || policy::asks_first(&now.name, &bound.window.app).is_some())
                     .then(|| format!("{what} in {}?", asked_app(bound)))
             }
-            // A drag moves things (files, messages, cards), so it always asks.
-            Call::Drag { from, to } => {
+            // Undo takes back a drag, but not one onto the Trash or between folders.
+            Call::Drag { from, to, .. } => {
                 let bound = self.guard()?;
                 in_front(bound)?;
                 let (fx, fy, from) = self.place_native(bound, from)?;
                 let (tx, ty, to) = self.place_native(bound, to)?;
                 self.point_in_window(bound, fx, fy)?;
                 self.point_in_window(bound, tx, ty)?;
-                Some(format!("Drag {from} to {to} in {}?", app_label(&bound.window)))
+                let ask = policy::is_file_manager(&bound.window.app)
+                    || policy::is_shell_program(&bound.window.app)
+                    || policy::asks_first(&to, &bound.window.app).is_some();
+                ask.then(|| format!("Drag {from} to {to} in {}?", app_label(&bound.window)))
             }
             Call::Open(Open::Url(url)) => Some(format!("Open {} in your browser?", clip(url, 120))),
             Call::Open(Open::App(name)) => {
@@ -974,6 +1153,44 @@ impl Desktop {
         }
         Ok(policy::is_search_field(&field.name)
             && self.os.value(&element).is_some_and(|v| !v.is_empty() && !policy::reads_as_address(&v)))
+    }
+
+    /// Enter would do more than add a line or press a harmless button: send
+    /// words to someone, open a link the person hasn't named, run a command.
+    fn enter_matters(&self, bound: &Bound, target: Option<&str>) -> Result<bool, String> {
+        let window = &bound.window;
+        let in_app = |field: &str| {
+            policy::sends_on_enter(&window.app, &window.title, field)
+                || policy::risky_word(field).is_some()
+                || policy::mentions_money(&window.title)
+        };
+        if let Some(id) = target {
+            return Ok(in_app(&self.live_target(bound, id)?.1.name));
+        }
+        // A small window with "Delete" on a button is a question, and Enter may
+        // be its answer wherever the keyboard is.
+        const DIALOG: usize = 12;
+        if bound.targets.len() <= DIALOG
+            && bound
+                .targets
+                .iter()
+                .any(|t| t.snap.role == "button" && policy::asks_first(&t.snap.name, &window.app).is_some())
+        {
+            return Ok(true);
+        }
+        let Some((element, field)) = self.os.focused()? else { return Ok(in_app("")) };
+        let goes_somewhere = policy::is_search_field(&field.name)
+            && !field.secure
+            && self.os.value(&element).is_none_or(|v| policy::reads_as_address(&v));
+        Ok(goes_somewhere || in_app(&field.name))
+    }
+
+    /// Typing this presses Enter or Tab on the way, where that sends or leaves
+    /// the field. Pasted text presses nothing.
+    fn types_enter(&self, bound: &Bound, text: &str, field: &str) -> bool {
+        text.contains(['\n', '\t'])
+            && self.paste.is_none()
+            && (text.contains('\t') || policy::sends_on_enter(&bound.window.app, &bound.window.title, field))
     }
 
     // ---- tools ---------------------------------------------------------
@@ -1006,12 +1223,50 @@ impl Desktop {
         include_text: bool,
         max: usize,
     ) -> Result<Vec<Value>, String> {
+        let window = self.not_likh(window)?;
+        let walk = self.os.controls(&window, include_text, WALK_BUDGET)?;
+        self.look(window, behind, walk, include_text, query, max)?;
+        let mut items = self.show();
+        self.add_picture(&mut items);
+        Ok(items)
+    }
+
+    /// A window that lists next to nothing is shown as well: a game engine or
+    /// a canvas says everything in its pixels. Only when that can go without
+    /// a question; if it can't, the list still answers the call.
+    fn add_picture(&mut self, items: &mut Vec<Value>) {
+        let wanted = self
+            .bound
+            .as_ref()
+            .is_some_and(|b| !b.behind && !b.full.is_empty() && thin(b) && !policy::keeps_secrets(&b.window.app));
+        if wanted {
+            match self.screenshot(None) {
+                Ok(picture) => items.extend(picture),
+                Err(why) => items.push(text_item(format!("No picture of it: {why}"))),
+            }
+        }
+    }
+
+    /// `report`, with a picture when the controls can't tell what changed.
+    fn report_seen(&mut self, done: String) -> Vec<Value> {
+        let mut items = self.report(done);
+        self.add_picture(&mut items);
+        items
+    }
+
+    /// The person started Live from likh's own window: the app they mean is the
+    /// one behind it, so bring that forward.
+    fn not_likh(&self, window: os::Window) -> Result<os::Window, String> {
+        if window.pid != std::process::id() {
+            return Ok(window);
+        }
+        self.check_live()?;
+        self.os.step_aside()?;
+        let window = self.os.foreground()?;
         if window.pid == std::process::id() {
             return Err("likh's own window is in front. Switch to the app you want help with.".into());
         }
-        let walk = self.os.controls(&window, include_text, WALK_BUDGET)?;
-        self.look(window, behind, walk, include_text, query, max)?;
-        Ok(self.show())
+        Ok(window)
     }
 
     /// The whole of the last look, for the model.
@@ -1221,19 +1476,20 @@ impl Desktop {
             None => window.rect,
         };
         let (pixels, masked) = self.masked_capture(window, &region)?;
-        let pid = window.pid;
         let shrunk = pixels.shrink_to(image::MAX_SIDE);
         let logical = to_logical(&bound.displays, &region);
         let per_px = logical.w / shrunk.w as f64;
         let url = shrunk.data_url(image::JPEG_QUALITY)?;
         let note = format!(
-            "Picture of {} “{}”, area {} in {COORDINATES}. One picture pixel is {per_px:.2} logical pixels{}.",
+            "Picture of {} “{}”, area {} in {COORDINATES}. To act on something in it, give its x,y in this picture ({}x{}) with picture: true{}.",
             app_label(window),
             clip(&window.title, 60),
             logical.to_json(),
+            shrunk.w,
+            shrunk.h,
             if masked == 0 { String::new() } else { format!("; {masked} password field(s) blacked out") },
         );
-        self.pictured.insert(pid);
+        self.shot = Some(Shot { window: window.clone(), area: logical, per_px });
         Ok(vec![text_item(note), json!({"type": "inputImage", "imageUrl": url})])
     }
 
@@ -1249,6 +1505,9 @@ impl Desktop {
             .map(|(_, s)| s.rect)
             .collect();
         self.check_live()?;
+        if !os::pictures_allowed() {
+            os::ask_for_pictures();
+        }
         let mut pixels = self.os.capture(window, region)?;
         let kx = pixels.w as f64 / region.w;
         let ky = pixels.h as f64 / region.h;
@@ -1267,7 +1526,42 @@ impl Desktop {
         Ok((pixels, masked))
     }
 
-    fn click(&mut self, at: ClickAt, button: Button, clicks: u32) -> Result<String, String> {
+    /// A point in the last picture, as a logical point on the screen now.
+    fn picture_point(&self, x: f64, y: f64) -> Result<(f64, f64), String> {
+        let shot = self.shot.as_ref().ok_or("There's no picture yet. Take one with desktop_screenshot.")?;
+        let front = self.os.foreground()?;
+        if !self.os.same_window(&front, &shot.window) {
+            return Err("The last picture was of another window. Take a new one with desktop_screenshot.".into());
+        }
+        let displays = self.os.displays()?;
+        let unit = display_for(&displays, &front.rect).map_or(1.0, |d| d.native_per_logical);
+        shot.on_screen(&front.rect, unit, x, y)
+    }
+
+    fn menu(&mut self, path: &[String]) -> Result<String, String> {
+        let bound = self.guard()?;
+        in_front(bound)?;
+        let (window, app) = (bound.window.clone(), app_label(&bound.window));
+        self.check_live()?;
+        self.os.menu(&window, path)?;
+        self.sent_input();
+        Ok(format!("Chose {} in {app}.", quoted(&path.join(" > "))))
+    }
+
+    /// The pointer goes there and presses nothing: menus and tips that open on hover.
+    fn hover(&mut self, at: &ClickAt) -> Result<String, String> {
+        let bound = self.guard()?;
+        in_front(bound)?;
+        let app = app_label(&bound.window);
+        let (x, y, label) = self.place_native(bound, at)?;
+        self.point_in_window(bound, x, y)?;
+        self.check_live()?;
+        self.os.move_to(x, y)?;
+        self.sent_input();
+        Ok(format!("Moved the pointer to {label} in {app}."))
+    }
+
+    fn click(&mut self, at: ClickAt, button: Button, clicks: u32, held: &[Mod]) -> Result<String, String> {
         let bound = self.guard()?;
         let app = app_label(&bound.window);
         let (x, y, label) = match at {
@@ -1282,6 +1576,7 @@ impl Desktop {
                 }
                 if button == Button::Left
                     && clicks == 1
+                    && held.is_empty()
                     && let Some(how) = self.os.press(&t.element)?
                 {
                     return Ok(format!("Pressed {} in {app} ({how}).", quoted(&now.name)));
@@ -1289,7 +1584,7 @@ impl Desktop {
                 let (cx, cy) = now.rect.center();
                 (cx, cy, quoted(&now.name))
             }
-            ClickAt::Point(lx, ly) => {
+            ClickAt::Point(lx, ly, _) => {
                 let (nx, ny) = point_to_native(&bound.displays, lx, ly).ok_or("That point is off every display.")?;
                 (nx, ny, format!("({lx:.0}, {ly:.0})"))
             }
@@ -1298,7 +1593,7 @@ impl Desktop {
         self.point_in_window(bound, x, y)?;
         self.no_held_keys()?;
         self.check_live()?;
-        self.os.click(x, y, button, clicks)?;
+        self.os.click(x, y, button, clicks, held)?;
         self.sent_input();
         let how = match (button, clicks) {
             (Button::Right, _) => "Right-clicked",
@@ -1318,7 +1613,7 @@ impl Desktop {
                 let (x, y) = now.rect.center();
                 Ok((x, y, quoted(&now.name)))
             }
-            ClickAt::Point(lx, ly) => {
+            ClickAt::Point(lx, ly, _) => {
                 let (x, y) = point_to_native(&bound.displays, *lx, *ly).ok_or("That point is off every display.")?;
                 Ok((x, y, format!("({lx:.0}, {ly:.0})")))
             }
@@ -1373,7 +1668,7 @@ impl Desktop {
         Ok(format!("{done} in {app} ({how})."))
     }
 
-    fn drag(&mut self, from: &ClickAt, to: &ClickAt) -> Result<String, String> {
+    fn drag(&mut self, from: &ClickAt, to: &ClickAt, button: Button, held: &[Mod]) -> Result<String, String> {
         let bound = self.guard()?;
         in_front(bound)?;
         let app = app_label(&bound.window);
@@ -1383,7 +1678,7 @@ impl Desktop {
         self.point_in_window(bound, tx, ty)?;
         self.no_held_keys()?;
         self.check_live()?;
-        self.os.drag((fx, fy), (tx, ty))?;
+        self.os.drag((fx, fy), (tx, ty), button, held)?;
         self.sent_input();
         Ok(format!("Dragged {from} to {to} in {app} with the mouse."))
     }
@@ -1396,9 +1691,17 @@ impl Desktop {
         }
         self.check_live()?;
         self.os.focus(&t.element)?;
-        let landed = self.os.focused()?.is_some_and(|(_, f)| {
-            f.pid == now.pid && f.role == now.role && f.rect.close_to(&now.rect, targets::RECT_TOLERANCE)
-        });
+        // A web page moves focus a moment after it's asked to.
+        let started = Instant::now();
+        let landed = loop {
+            let landed = self.os.focused()?.is_some_and(|(_, f)| {
+                f.pid == now.pid && f.role == now.role && f.rect.close_to(&now.rect, targets::RECT_TOLERANCE)
+            });
+            if landed || started.elapsed() > FOCUS_LIMIT {
+                break landed;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
         if !landed {
             return Err(format!("{} didn't take focus.", quoted(&now.name)));
         }
@@ -1435,14 +1738,19 @@ impl Desktop {
             }
             None => {
                 in_front(bound)?;
-                let (_, f) = self.os.focused()?.ok_or("Nothing has keyboard focus.")?;
-                if f.pid != bound.window.pid {
-                    return Err("Keyboard focus isn't in the window in front.".into());
+                match self.os.focused()? {
+                    // A game engine draws its own fields and can't say which has the keyboard.
+                    None if thin(bound) => "the window".into(),
+                    None => return Err("Nothing has keyboard focus.".into()),
+                    Some((_, f)) if f.pid != bound.window.pid => {
+                        return Err("Keyboard focus isn't in the window in front.".into());
+                    }
+                    Some((_, f)) if f.secure => {
+                        return Err("A password field has focus. likh never types passwords.".into());
+                    }
+                    Some((_, f)) if f.name.is_empty() => "the focused field".into(),
+                    Some((_, f)) => quoted(&f.name),
                 }
-                if f.secure {
-                    return Err("A password field has focus. likh never types passwords.".into());
-                }
-                if f.name.is_empty() { "the focused field".into() } else { quoted(&f.name) }
             }
         };
         self.no_held_keys()?;
@@ -1450,6 +1758,15 @@ impl Desktop {
             let all = policy::parse_combo(if Platform::host() == Platform::Macos { "cmd+a" } else { "ctrl+a" })?;
             self.check_live()?;
             self.os.press_combo(&all)?;
+        }
+        if text.contains(['\n', '\t'])
+            && let Some(paste) = self.paste
+        {
+            self.check_live()?;
+            paste(text)?;
+            self.draft = Some((bound.window.clone(), text.to_owned()));
+            self.sent_input();
+            return Ok(format!("Pasted {} characters into {label} in {app}.", text.chars().count()));
         }
         // Stop can arrive mid-paragraph. Bound how much gets dispatched at
         // once, preserve full Unicode scalars and recheck focus between chunks.
@@ -1461,11 +1778,15 @@ impl Desktop {
                 if !self.os.same_window(&window, &bound.window) || self.os.secure_input_on() {
                     return Err("Typing stopped because the window or secure input changed.".into());
                 }
-                let (_, field) = self.os.focused()?.ok_or("The text field lost focus.")?;
-                if field.secure || field.pid != bound.window.pid {
-                    return Err("Typing stopped because keyboard focus changed.".into());
-                }
-                if let Some(id) = target {
+                let field = match self.os.focused()? {
+                    Some((_, field)) if field.secure || field.pid != bound.window.pid => {
+                        return Err("Typing stopped because keyboard focus changed.".into());
+                    }
+                    Some((_, field)) => Some(field),
+                    None if target.is_none() && thin(bound) => None,
+                    None => return Err("The text field lost focus.".into()),
+                };
+                if let (Some(id), Some(field)) = (target, field) {
                     let (_, expected) = self.live_target(bound, id)?;
                     if expected.name != field.name || expected.role != field.role || expected.rect != field.rect {
                         return Err("Typing stopped because the text field changed.".into());
@@ -1480,7 +1801,13 @@ impl Desktop {
         Ok(format!("Typed {} characters into {label} in {app}.", text.chars().count()))
     }
 
-    fn key(&mut self, combo: &Combo, target: Option<&str>, repeat: u32) -> Result<String, String> {
+    fn key(
+        &mut self,
+        combo: &Combo,
+        target: Option<&str>,
+        repeat: u32,
+        hold: Option<Duration>,
+    ) -> Result<String, String> {
         let p = Platform::host();
         if let KeyVerdict::Deny(why) = policy::classify_combo(combo, p) {
             return Err(format!("likh never presses {}: it {why}.", combo.label(p)));
@@ -1494,11 +1821,30 @@ impl Desktop {
         self.no_held_keys()?;
         for _ in 0..repeat {
             self.check_live()?;
-            self.os.press_combo(combo)?;
+            note_escape(combo);
+            match hold {
+                None => self.os.press_combo(combo)?,
+                Some(time) => self.hold(combo, time)?,
+            }
         }
         self.sent_input();
         let times = if repeat > 1 { format!(" {repeat} times") } else { String::new() };
-        Ok(format!("Pressed {}{times} in {app}.", combo.label(p)))
+        let how = hold.map_or("Pressed".into(), |time| format!("Held for {:.1} s:", time.as_secs_f64()));
+        Ok(format!("{how} {}{times} in {app}.", combo.label(p)))
+    }
+
+    /// Key down, wait, key up. Stop lets go at once, and so does another window
+    /// coming to the front. The key always comes up.
+    fn hold(&mut self, combo: &Combo, time: Duration) -> Result<(), String> {
+        let started = Instant::now();
+        self.os.key_down(combo, true)?;
+        self.sent_input();
+        let mut went = Ok(());
+        while went.is_ok() && started.elapsed() < time {
+            std::thread::sleep(Duration::from_millis(30).min(time.saturating_sub(started.elapsed())));
+            went = self.check_live().and_then(|()| self.check_unlocked()).and_then(|()| self.guard().map(|_| ()));
+        }
+        self.os.key_down(combo, false).and(went)
     }
 
     fn scroll(&mut self, at: Option<&ClickAt>, dir: ScrollDir, amount: u32) -> Result<String, String> {

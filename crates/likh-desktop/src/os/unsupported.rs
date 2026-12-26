@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::Walk;
 use crate::geometry::{Display, Rect};
 use crate::image::Pixels;
-use crate::policy::Combo;
+use crate::policy::{Combo, Mod};
 use crate::targets::Snapshot;
 use crate::{Button, ScrollDir};
 
@@ -40,6 +40,12 @@ pub struct Os;
 pub fn screen_locked() -> bool {
     false
 }
+
+pub fn pictures_allowed() -> bool {
+    false
+}
+
+pub fn ask_for_pictures() {}
 
 impl Os {
     pub fn new() -> Os {
@@ -93,10 +99,10 @@ impl Os {
     pub fn pid_at(&self, _x: f64, _y: f64) -> Option<u32> {
         None
     }
-    pub fn click(&self, _x: f64, _y: f64, _b: Button, _clicks: u32) -> Result<(), String> {
+    pub fn click(&self, _x: f64, _y: f64, _b: Button, _clicks: u32, _held: &[Mod]) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
-    pub fn drag(&self, _from: (f64, f64), _to: (f64, f64)) -> Result<(), String> {
+    pub fn drag(&self, _from: (f64, f64), _to: (f64, f64), _b: Button, _held: &[Mod]) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub fn set_expanded(&self, _e: &Element, _open: bool) -> Result<Option<&'static str>, String> {
@@ -112,6 +118,20 @@ impl Os {
         Err(UNSUPPORTED.into())
     }
     pub fn press_combo(&self, _combo: &Combo) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn key_down(&self, _combo: &Combo, _down: bool) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn move_to(&self, _x: f64, _y: f64) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn menu(&self, _w: &Window, _names: &[String]) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub fn warm(&self) {}
+    pub fn rest(&self) {}
+    pub fn step_aside(&self) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub fn modifiers_down(&self) -> bool {

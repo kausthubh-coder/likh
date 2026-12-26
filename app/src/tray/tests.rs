@@ -54,7 +54,8 @@ fn app(marker: Option<PathBuf>) -> App {
             last: None,
             last_text: None,
         })),
-        settings: Arc::new(RwLock::new(Settings::default())),
+        // On, finishing setup would make this test binary start at the developer's next login.
+        settings: Arc::new(RwLock::new(Settings { start_with_windows: false, ..Settings::default() })),
         updates: Updates::new(None),
         tray: None,
         setup: Some((window::Id::unique(), Onboarding::new(crate::codex_auth::CodexStatus::SignedOut))),

@@ -168,7 +168,8 @@ use support::process_gone;
 fn full_round_trip(dir: &Path) -> Result<(), String> {
     set_mode(dir, "full");
     let started = Instant::now();
-    let (commands, events) = likh_voice::start(tools(), "Answer with the test number.".into())?;
+    let (commands, events) =
+        likh_voice::start_with_mic(tools(), "Answer with the test number.".into(), None, Some("fake-terra"))?;
     if started.elapsed() > Duration::from_millis(50) {
         return Err(format!("start took {} ms", started.elapsed().as_millis()));
     }
@@ -200,6 +201,15 @@ fn full_round_trip(dir: &Path) -> Result<(), String> {
         && thread["dynamicTools"] == json!(tools());
     if !locked {
         return Err(format!("thread/start isn't locked down: {thread}"));
+    }
+    // Codex's own coding prompt would ride along on every step.
+    if !thread["baseInstructions"].as_str().is_some_and(|rules| rules.contains("likh Live"))
+        || thread["developerInstructions"] != "Answer with the test number."
+    {
+        return Err(format!("thread/start lacks likh's own instructions: {thread}"));
+    }
+    if thread["model"] != "fake-terra" || thread["serviceTier"] != "priority" {
+        return Err(format!("the picked model isn't used, in the fast lane: {thread}"));
     }
 
     for piece in ["What is", " the test number?"] {
@@ -416,6 +426,9 @@ impl Fake {
         let id = message["id"].clone();
         match message["method"].as_str() {
             Some("initialize") => self.send(json!({ "id": id, "result": { "userAgent": "fake" } })),
+            Some("model/list") => self.send(json!({ "id": id, "result": { "data": [
+                { "id": "fake-terra", "serviceTiers": [{ "id": "priority", "name": "Fast" }] }
+            ] } })),
             Some("account/read") => {
                 let kind = if self.mode == "apikey" { "apiKey" } else { "chatgpt" };
                 self.send(json!({ "id": id, "result": { "account": { "type": kind }, "requiresOpenaiAuth": true } }));

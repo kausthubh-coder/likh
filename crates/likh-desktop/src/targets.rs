@@ -302,9 +302,36 @@ pub fn order(a: &Snapshot, b: &Snapshot) -> std::cmp::Ordering {
         .then(a.rect.x.total_cmp(&b.rect.x))
 }
 
+/// The menu item someone means by `name`: the same words whatever the case and
+/// a trailing "…", else the only one that starts with them.
+pub fn menu_item(titles: &[String], name: &str) -> Option<usize> {
+    let plain = |s: &str| s.trim().trim_end_matches(['…', '.']).trim().to_lowercase();
+    let want = plain(name);
+    if want.is_empty() {
+        return None;
+    }
+    titles.iter().position(|t| plain(t) == want).or_else(|| {
+        let mut starts = titles.iter().enumerate().filter(|(_, t)| plain(t).starts_with(&want));
+        let first = starts.next()?;
+        starts.next().is_none().then_some(first.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_item_is_found_by_the_words_on_it() {
+        let menu = ["New Window", "Save", "Save As…", "Export", "Share…", ""].map(String::from);
+        let at = |name| menu_item(&menu, name);
+        assert_eq!(at("save"), Some(1), "the whole name wins over a longer one");
+        assert_eq!(at("Save as..."), Some(2));
+        assert_eq!(at("share"), Some(4));
+        assert_eq!(at("new"), Some(0), "the only one that starts so");
+        assert_eq!(at("s"), None, "three start so");
+        assert_eq!(at(""), None);
+    }
 
     #[test]
     fn a_name_finds_the_control_a_person_would_mean_and_never_guesses() {

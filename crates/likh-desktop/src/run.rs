@@ -68,6 +68,8 @@ struct Step {
     args: Value,
     /// Whom a message goes to, in the person's words.
     to: Option<String>,
+    /// Its x,y are pixels of the last picture.
+    picture: bool,
 }
 
 pub struct Run {
@@ -149,20 +151,28 @@ impl Step {
         // A null is an argument the model left out.
         args.retain(|_, v| !v.is_null());
         let what = args.remove("do").and_then(|v| v.as_str().map(str::to_owned)).ok_or("do is required")?;
-        if !["click", "type", "key", "scroll", "set", "drag", "open", "wait"].contains(&what.as_str()) {
-            return Err(format!("\"{what}\" isn't click, type, key, scroll, set, drag, open or wait"));
+        if !["click", "move", "menu", "type", "key", "scroll", "set", "drag", "open", "wait"].contains(&what.as_str()) {
+            return Err(format!("\"{what}\" isn't click, move, menu, type, key, scroll, set, drag, open or wait"));
         }
         let to = match args.remove("to") {
             None => None,
             Some(Value::String(to)) => Some(to),
             Some(_) => return Err("to must be a name".into()),
         };
-        let step = Step { name: format!("desktop_{what}"), args: Value::Object(args), to };
+        let picture = match args.remove("picture") {
+            None => false,
+            Some(Value::Bool(picture)) => picture,
+            Some(_) => return Err("picture must be true or false".into()),
+        };
+        let step = Step { name: format!("desktop_{what}"), args: Value::Object(args), to, picture };
         if what == "wait" {
             step.target("target").filter(|t| !t.trim().is_empty()).ok_or("wait needs the target to wait for")?;
         } else {
             // Every step is checked before the first one runs.
             Call::parse(&step.name, &step.args)?;
+        }
+        if picture && what == "click" && step.target("target").is_none_or(|t| t.trim().is_empty()) {
+            return Err("say in target what's there in the picture".into());
         }
         Ok(step)
     }
@@ -174,7 +184,7 @@ impl Step {
     /// `click “Send”`, for saying which step a run stopped at.
     fn label(&self) -> String {
         let what = self.name.trim_start_matches("desktop_");
-        let on = ["target", "keys", "app", "url", "direction", "text"].iter().find_map(|k| self.target(k));
+        let on = ["target", "keys", "path", "app", "url", "direction", "text"].iter().find_map(|k| self.target(k));
         on.map_or_else(|| what.to_owned(), |on| format!("{what} “{}”", clip(on, 40)))
     }
 }
@@ -199,7 +209,7 @@ impl Desktop {
                 Err(why) => return self.stop(run, &why),
             }
         }
-        Turn::Done(Ok(self.report(run.done.join("\n"))))
+        Turn::Done(Ok(self.report_seen(run.done.join("\n"))))
     }
 
     /// The run ends here. What's on screen now goes along, so the model can
@@ -325,10 +335,7 @@ impl Desktop {
         } else if by_id {
             return Err("Look first: call desktop_observe.".into());
         }
-        let window = self.os.foreground()?;
-        if window.pid == std::process::id() {
-            return Err("likh's own window is in front. Switch to the app you want help with.".into());
-        }
+        let window = self.not_likh(self.os.foreground()?)?;
         if !named.is_empty() || step.args.get("x").is_some() {
             let walk = self.os.controls(&window, false, WALK_BUDGET)?;
             return self.look(window, false, walk, false, None, DEFAULT_TARGETS);
@@ -356,13 +363,26 @@ impl Desktop {
     /// The step's arguments with every named control turned into its id.
     fn with_ids(&mut self, step: &Step) -> Result<Value, String> {
         let mut args = step.args.clone();
-        for key in ["target", "to_target"] {
+        for (key, x) in [("target", "x"), ("to_target", "to_x")] {
             let Some(wanted) = step.target(key) else { continue };
+            // With a point, the name only says what's there.
+            if args[x].is_number() {
+                continue;
+            }
             if self.has_target(wanted) || targets::looks_like_id(wanted) {
                 continue;
             }
             let kind = if step.name == "desktop_type" { Named::Field } else { Named::Any };
             args[key] = json!(self.find_named(wanted, kind, NAMED_WAIT, false)?);
+        }
+        for (x, y) in [("x", "y"), ("to_x", "to_y")] {
+            if step.picture
+                && let (Some(px), Some(py)) = (args[x].as_f64(), args[y].as_f64())
+            {
+                let (at_x, at_y) = self.picture_point(px, py)?;
+                args[x] = json!(at_x);
+                args[y] = json!(at_y);
+            }
         }
         Ok(args)
     }
@@ -431,7 +451,7 @@ impl Desktop {
             {
                 self.message(b, to, false).unwrap_or_else(|| tap(text))
             }
-            (Call::Key { combo, target: None, repeat: 1 }, Some(b)) if policy::is_plain_enter(combo) => {
+            (Call::Key { combo, target: None, repeat: 1, hold: None }, Some(b)) if policy::is_plain_enter(combo) => {
                 // An address in the address bar is a link: the site they named.
                 if let Some(host) = self.address_typed(b).as_deref().and_then(consent::site) {
                     return Ask { text, said: Some(Said::Site(host)) };

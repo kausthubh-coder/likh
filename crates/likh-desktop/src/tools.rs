@@ -24,10 +24,10 @@ pub fn specs() -> Vec<Value> {
         tool(
             "desktop_observe",
             "Read the window in front, or another app's (app): its title, the displays, the other open apps, and \
-             its controls (buttons, fields, links, tabs...), one per line: `id role \"name\" = \"value\" states \
-             x,y wxh`. Read-only and quick. desktop_do already returns what changed: don't look again after it. \
-             Password fields say `password` and are never read. Positions are logical pixels from the primary \
-             display's top-left.",
+             its controls, one per line: `id role \"name\" = \"value\" states x,y wxh`. A window that lists little \
+             (games, 3D editors, canvases) comes with a picture. Read-only and quick. desktop_do already returns \
+             what changed: don't look again after it. Password fields are never read. Positions are logical pixels \
+             from the primary display's top-left.",
             json!({
                 "app": {"type": "string", "description": "Another open app, by name. It stays behind; the next steps use its controls there, and ask first."},
                 "query": {"type": "string", "description": "Only controls whose name, role or value contains this."},
@@ -38,27 +38,30 @@ pub fn specs() -> Vec<Value> {
         ),
         tool(
             "desktop_screenshot",
-            "A picture of the window in front, or of the area around one target. Use only when observe's controls \
-             don't answer the question. Asks the person once per app. Password fields are blacked out.",
+            "A picture of the window in front, or of the area around one target. Only when the controls don't \
+             answer the question. Password fields are blacked out.",
             json!({"target": {"type": "string", "description": "A target id."}}),
             &[],
         ),
         tool(
             "desktop_do",
             "Do things in the window in front: 1 to 12 steps, in order, in one call. Send every step you already \
-             know, not one at a time: each call costs the person seconds. You don't need to observe first when you \
-             can name the controls: [{do:open,app:\"Notes\"},{do:click,target:\"New note\"},{do:type,text:\"Milk\"}]. \
+             know, not one at a time: each call costs the person seconds. No need to observe first when you can \
+             name the controls: [{do:open,app:\"Notes\"},{do:click,target:\"New note\"},{do:type,text:\"Milk\"}]. \
              A named control is waited for, so steps can cross pages and dialogs. It stops at the first step that \
              can't run, says which ones did, and returns what changed on screen: check that before saying it's done.\n\
-             click: target, or x,y where no control is listed; also ticks a box or flips a switch. button, clicks (2 opens or selects a word, 3 a line).\n\
+             click: target, or x,y; also ticks a box or flips a switch. button, clicks (2 opens or selects a word, 3 a line), keys held meanwhile (\"shift\").\n\
+             move: the pointer onto target or x,y, for menus that open on hover.\n\
              type: text into target, or the focused field. replace sets the whole field. Never passwords.\n\
-             key: keys like \"enter\", \"ctrl+t\", \"alt+left\" (cmd on a Mac); repeat; target focuses first.\n\
+             key: keys like \"enter\", \"ctrl+t\", \"alt+left\" (cmd on a Mac); repeat; seconds holds them down (\"w\" to walk); target focuses first. The app's shortcuts are the fastest way.\n\
+             menu: path in the Mac menu bar, like \"File > Export\". A wrong name returns the real ones.\n\
              scroll: direction, amount 1-15, on target, x,y or the window. For the very top or bottom use key ctrl+home or ctrl+end (cmd+up, cmd+down).\n\
-             set: expanded true/false opens or closes a menu, tree node or combo box; value moves a slider.\n\
-             drag: target or x,y to to_target or to_x,to_y.\n\
+             set: expanded opens or closes a menu, tree node or combo box; value moves a slider.\n\
+             drag: target or x,y to to_target or to_x,to_y; button, keys.\n\
              open: app by name (also brings it forward), or an http(s) url.\n\
              wait: until target is there, up to 10 s.\n\
-             likh itself asks the person before a step that sends, deletes, buys or can't be undone. For a message \
+             picture:true when x,y are pixels in the last picture; then target says what's there.\n\
+             likh itself asks the person before what can't be taken back (send, delete, buy, install). For a message \
              to one person, put their name, as the user said it, in to on the step that sends it.",
             json!({
                 "steps": {
@@ -68,10 +71,12 @@ pub fn specs() -> Vec<Value> {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "do": {"type": "string", "enum": ["click", "type", "key", "scroll", "set", "drag", "open", "wait"]},
-                            "target": {"type": "string", "description": "A control's visible name (\"Compose\", \"Search field\"), or its id from the last look when names repeat."},
+                            "do": {"type": "string", "enum": ["click", "move", "type", "key", "menu", "scroll", "set", "drag", "open", "wait"]},
+                            "target": {"type": "string", "description": "A control's visible name (\"Compose\", \"Search field\"), or its id from the last look when names repeat. With x,y: what is there."},
                             "text": {"type": "string", "maxLength": 2000},
                             "keys": text,
+                            "seconds": {"type": "number", "maximum": 10},
+                            "path": text,
                             "app": text,
                             "url": text,
                             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
@@ -83,6 +88,7 @@ pub fn specs() -> Vec<Value> {
                             "repeat": {"type": "integer", "minimum": 1, "maximum": 20},
                             "expanded": {"type": "boolean"},
                             "value": num,
+                            "picture": {"type": "boolean"},
                             "x": num,
                             "y": num,
                             "to_target": text,
@@ -144,8 +150,14 @@ mod tests {
             {"do": "open", "app": "Notes"},
             {"do": "open", "url": "https://example.com"},
             {"do": "wait", "target": "a"},
+            {"do": "move", "target": "a"},
+            {"do": "menu", "path": "File > Export"},
+            {"do": "key", "keys": "w", "seconds": 1.5},
+            {"do": "click", "target": "Play", "x": 1, "y": 2, "picture": true, "keys": "shift"},
         ]});
-        assert!(crate::Run::parse(&whole).is_ok());
+        for step in whole["steps"].as_array().into_iter().flatten() {
+            assert_eq!(crate::Run::parse(&json!({"steps": [step]})).err(), None, "{step}");
+        }
         let used: std::collections::BTreeSet<&str> = whole["steps"]
             .as_array()
             .into_iter()

@@ -6,6 +6,7 @@ mod instant;
 mod tests;
 mod tools;
 
+use crate::diagnostics::Span;
 use crate::dictation::Input;
 use crate::pill::live::{self, Badge, Board, Change, Plane, Pointer, Tap};
 use crate::pill::{Pill, Show};
@@ -119,6 +120,7 @@ impl Active {
             specs,
             tools::rules(options),
             settings.microphone.as_ref().map(|m| m.id.clone()),
+            Some(settings.live_model.id()),
         )?;
         let stop = Stop { voice: voice.clone(), ended: Arc::default(), cancelled: worker.cancellation() };
         let cancel = stop.clone();
@@ -191,6 +193,8 @@ struct Heard {
     acted: bool,
     /// When the model last asked for something on the desktop.
     asked: Option<Instant>,
+    /// The model has taken its first step since they last spoke.
+    answered: bool,
 }
 
 impl Default for Heard {
@@ -204,6 +208,7 @@ impl Default for Heard {
             said: VecDeque::new(),
             acted: false,
             asked: None,
+            answered: true,
         }
     }
 }
@@ -213,6 +218,7 @@ impl Heard {
         if self.partial.is_empty() {
             self.acted = false;
         }
+        self.answered = false;
         // One sentence, however long: keep the memory bounded.
         if self.partial.len() < 4000 {
             self.partial.push_str(text);
@@ -254,6 +260,27 @@ impl Heard {
     }
 }
 
+/// Which of the known ways a tool failed. The reason itself can hold what's on
+/// screen, so it never goes in the trace.
+fn kind_of(reason: &str) -> &'static str {
+    const KINDS: &[(&str, &str)] = &[
+        ("Accessibility permission", "no Accessibility permission"),
+        ("Screen Recording permission", "no Screen Recording permission"),
+        ("likh's own window", "likh's own window was in front"),
+        ("no window open", "the app shows no window"),
+        ("window in front changed", "another window came to the front"),
+        ("picture", "the picture was out of date"),
+        ("there's no ", "no such control"),
+        ("There's no ", "no such menu item"),
+        ("controls are called", "several controls with that name"),
+        ("keyboard focus", "the keyboard was elsewhere"),
+        ("Skipped", "the person said no"),
+        ("needs the person", "it needed the person"),
+        ("long enough", "it took too long"),
+    ];
+    KINDS.iter().find(|(words, _)| reason.contains(words)).map_or("another reason", |(_, kind)| kind)
+}
+
 /// Something likh did by itself as the person said it.
 struct Deed {
     id: String,
@@ -291,6 +318,8 @@ struct Room {
     /// `likh_desktop::screen_locked`, asked once a second while a call is up. A test swaps it.
     locked: fn() -> bool,
     lock_checked: Option<Instant>,
+    /// The tool under way, for the trace.
+    timing: Option<Span>,
     /// Why Live ended by itself, when it wasn't an error.
     ended: Option<&'static str>,
 }
@@ -322,6 +351,7 @@ impl Room {
             error: None,
             locked: likh_desktop::screen_locked,
             lock_checked: None,
+            timing: None,
             ended: None,
         }
     }
@@ -329,6 +359,7 @@ impl Room {
     fn run(&mut self, events: Receiver<Event>, presses: Receiver<Tap>, stop: &Stop) {
         self.pill.show(Show::Hidden);
         self.redraw(false);
+        let mut connecting = Some(Span::start("live.connect"));
         loop {
             if stop.cancelled.load(Ordering::Acquire) {
                 break;
@@ -341,6 +372,7 @@ impl Room {
                     self.ended = Some("Live ended when the screen locked.");
                     break;
                 }
+                self.warm();
             }
             while let Ok(tap) = presses.try_recv() {
                 self.tap(tap);
@@ -363,7 +395,12 @@ impl Room {
             // would show the pointer at half the frames.
             let wait = if self.pointer.moving() { 8 } else { 16 };
             match events.recv_timeout(Duration::from_millis(wait)) {
-                Ok(Event::Ready) => self.online = true,
+                Ok(Event::Ready) => {
+                    self.online = true;
+                    if let Some(span) = connecting.take() {
+                        span.end(Ok(()));
+                    }
+                }
                 Ok(Event::Level(level)) => {
                     self.early = true;
                     if !self.muted {
@@ -377,6 +414,11 @@ impl Room {
                 }
                 Ok(Event::Tool { id, name, arguments }) => {
                     let call = Call::new(id, name, arguments);
+                    // From the last sound they made to the model's first step.
+                    if !self.heard.answered {
+                        self.heard.answered = true;
+                        Span::since("live.first_step", self.heard.loud).with("tool", call.name.as_str()).end(Ok(()));
+                    }
                     // Whatever this sentence asked for, the model has it now.
                     if call.name == "desktop_do" {
                         self.heard.acted = true;
@@ -586,8 +628,17 @@ impl Room {
             Err(e) => self.reply(id, Err(e)),
         }
     }
+    /// The app in front gets its controls ready before anyone asks for them: a
+    /// browser takes over two seconds. Nothing is read or sent.
+    fn warm(&self) {
+        if self.options.desktop && self.running.is_none() {
+            self.worker.warm();
+        }
+    }
     fn send_job(&mut self, call: Call, yes: Option<Yes>) {
         let id = call.id.clone();
+        let steps = call.args["steps"].as_array().map_or(1, Vec::len);
+        self.timing = Some(Span::start("live.tool").with("tool", call.name.as_str()).with("steps", steps));
         self.running = Some(call.title());
         if let Err(reason) = self.worker.submit(call, yes) {
             self.running = None;
@@ -599,6 +650,10 @@ impl Room {
         if !matches!(reply, Reply::Note(_)) {
             self.running = None;
             self.paused = false;
+            let timing = self.timing.take();
+            if let (Some(span), Reply::Answer(_, result)) = (timing, &reply) {
+                span.end(result.as_ref().map(|_| ()).map_err(|reason| kind_of(reason).to_owned()));
+            }
         }
         match reply {
             Reply::Note(Note::Paused) => self.paused = true,

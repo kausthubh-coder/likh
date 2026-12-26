@@ -371,32 +371,50 @@ fn key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn move_to(x: f64, y: f64) -> Result<(), String> {
+pub fn move_to(x: f64, y: f64) -> Result<(), String> {
     // SAFETY: plain call; the thread is per-monitor aware, so x, y are physical.
     unsafe { SetCursorPos(x.round() as i32, y.round() as i32) }
         .map_err(|e| format!("Windows didn't move the pointer: {e}"))
 }
 
-pub fn click(x: f64, y: f64, button: crate::Button, clicks: u32) -> Result<(), String> {
-    move_to(x, y)?;
-    let (down, up) = match button {
+/// Presses or lets go of the keys held with the mouse.
+fn held(mods: &[u16], down: bool) -> Result<(), String> {
+    if mods.is_empty() {
+        return Ok(());
+    }
+    let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    send(&mods.iter().map(|&m| key(m, 0, flags)).collect::<Vec<_>>())
+}
+
+fn button_flags(button: crate::Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    match button {
         crate::Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         crate::Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         crate::Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-    };
+    }
+}
+
+pub fn click(x: f64, y: f64, button: crate::Button, clicks: u32, mods: &[u16]) -> Result<(), String> {
+    move_to(x, y)?;
+    let (down, up) = button_flags(button);
     let inputs: Vec<INPUT> = (0..clicks).flat_map(|_| [mouse(down, 0), mouse(up, 0)]).collect();
-    send(&inputs)
+    let clicked = held(mods, true).and_then(|()| send(&inputs));
+    held(mods, false).and(clicked)
 }
 
 /// Steps between the press and the release, so apps that track the pointer
 /// (drag and drop, sliders, selection) see it travel.
 pub const DRAG_STEPS: u32 = 12;
 
-/// Left button down at `from`, glide to `to`, up. The button always comes up,
-/// even when a move fails.
-pub fn drag(from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
+/// Button down at `from`, glide to `to`, up. The button and the held keys
+/// always come up, even when a move fails.
+pub fn drag(from: (f64, f64), to: (f64, f64), button: crate::Button, mods: &[u16]) -> Result<(), String> {
     move_to(from.0, from.1)?;
-    send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    let (down, up) = button_flags(button);
+    if let Err(e) = held(mods, true).and_then(|()| send(&[mouse(down, 0)])) {
+        held(mods, false)?;
+        return Err(e);
+    }
     std::thread::sleep(Duration::from_millis(40));
     let mut moved = Ok(());
     for i in 1..=DRAG_STEPS {
@@ -408,7 +426,7 @@ pub fn drag(from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(12));
     }
     std::thread::sleep(Duration::from_millis(40));
-    let up = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
+    let up = send(&[mouse(up, 0)]).and(held(mods, false));
     moved.and(up)
 }
 
@@ -449,6 +467,16 @@ pub fn chord(mods: &[u16], vk: u16, extended: bool) -> Result<(), String> {
     inputs.push(key(vk, 0, ext | KEYEVENTF_KEYUP));
     inputs.extend(mods.iter().rev().map(|&m| key(m, 0, KEYEVENTF_KEYUP)));
     send(&inputs)
+}
+
+/// The first or the second half of a chord.
+pub fn half_chord(mods: &[u16], vk: u16, extended: bool, down: bool) -> Result<(), String> {
+    let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+    if down {
+        held(mods, true)?;
+        return send(&[key(vk, 0, ext)]);
+    }
+    send(&[key(vk, 0, ext | KEYEVENTF_KEYUP)]).and(held(mods, false))
 }
 
 pub fn key_held(vk: i32) -> bool {

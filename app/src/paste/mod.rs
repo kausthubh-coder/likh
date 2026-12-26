@@ -11,7 +11,7 @@
 
 use crate::commands::Press;
 use arboard::Clipboard;
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+use enigo::{Direction, Enigo, InputResult, Key, Keyboard, Settings};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -65,8 +65,7 @@ pub fn press(press: Press) -> Result<(), String> {
         Press::Enter => Key::Return,
         Press::Tab => Key::Tab,
     };
-    let mut keys = Enigo::new(&Settings::default()).map_err(|error| error.to_string())?;
-    keys.key(key, Direction::Click).map_err(|error| error.to_string())
+    keyboard(|keys| keys.key(key, Direction::Click))
 }
 
 /// An action's `keys` step: one chord, modifiers held around its key.
@@ -75,22 +74,23 @@ pub fn chord(chord: &crate::actions::steps::Chord) -> Result<(), String> {
         return log_line(&log, &serde_json::json!({ "press": chord.name() }));
     }
     let key = enigo_key(&chord.key).ok_or_else(|| format!("likh can't press {}", chord.key))?;
-    let mut keys = Enigo::new(&Settings::default()).map_err(|error| error.to_string())?;
     let held: Vec<Key> =
         [(chord.ctrl, Key::Control), (chord.alt, Key::Alt), (chord.shift, Key::Shift), (chord.win, Key::Meta)]
             .into_iter()
             .filter_map(|(on, key)| on.then_some(key))
             .collect();
-    let mut result = Ok(());
-    for modifier in &held {
-        result = result.and(keys.key(*modifier, Direction::Press));
-    }
-    result = result.and(keys.key(key, Direction::Click));
-    // Always let go of every modifier, even if something failed.
-    for modifier in held.iter().rev() {
-        result = result.and(keys.key(*modifier, Direction::Release));
-    }
-    result.map_err(|error| error.to_string())
+    keyboard(|keys| {
+        let mut result = Ok(());
+        for modifier in &held {
+            result = result.and(keys.key(*modifier, Direction::Press));
+        }
+        result = result.and(keys.key(key, Direction::Click));
+        // Always let go of every modifier, even if something failed.
+        for modifier in held.iter().rev() {
+            result = result.and(keys.key(*modifier, Direction::Release));
+        }
+        result
+    })
 }
 
 /// The key a `keys` step names (`actions::steps::NAMED_KEYS`, letters, digits, F1 to F12).
@@ -208,16 +208,35 @@ fn log_line(log: &std::path::Path, line: &serde_json::Value) -> Result<(), Strin
 
 /// Ctrl (Cmd on macOS) plus a letter, in whatever app has focus.
 fn shortcut(letter: char) -> Result<(), String> {
-    let mut keys = Enigo::new(&Settings::default()).map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
     let modifier = Key::Meta;
     #[cfg(not(target_os = "macos"))]
     let modifier = Key::Control;
-    keys.key(modifier, Direction::Press).map_err(|error| error.to_string())?;
-    let pressed = keys.key(Key::Unicode(letter), Direction::Click);
-    // Always let go of the modifier, even if the letter failed.
-    let released = keys.key(modifier, Direction::Release);
-    pressed.and(released).map_err(|error| error.to_string())
+    keyboard(|keys| {
+        keys.key(modifier, Direction::Press)?;
+        let pressed = keys.key(Key::Unicode(letter), Direction::Click);
+        // Always let go of the modifier, even if the letter failed.
+        let released = keys.key(modifier, Direction::Release);
+        pressed.and(released)
+    })
+}
+
+/// Presses keys in whatever app has focus. On macOS that happens on the main
+/// thread: finding a letter's key reads the keyboard layout, and macOS kills an
+/// app that reads it anywhere else. Every real paste crashed likh (2026-12-26);
+/// a `LIKH_PASTE` log never gets here.
+fn keyboard(press: impl FnOnce(&mut Enigo) -> InputResult<()> + Send) -> Result<(), String> {
+    let work = || {
+        let mut keys = Enigo::new(&Settings::default()).map_err(|error| error.to_string())?;
+        press(&mut keys).map_err(|error| error.to_string())
+    };
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_none() {
+        let mut result = Ok(());
+        dispatch2::DispatchQueue::main().exec_sync(|| result = work());
+        return result;
+    }
+    work()
 }
 
 /// Clipboard managers and other apps hold the Windows clipboard for a few

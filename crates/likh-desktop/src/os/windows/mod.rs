@@ -136,6 +136,24 @@ pub fn screen_locked() -> bool {
     win32::session_locked() || win32::input_desktop_is_secure()
 }
 
+/// Windows has no permission for pictures of windows.
+pub fn pictures_allowed() -> bool {
+    true
+}
+
+pub fn ask_for_pictures() {}
+
+fn modifiers(mods: &[Mod]) -> Vec<u16> {
+    mods.iter()
+        .map(|m| match m {
+            Mod::Ctrl => 0x11,
+            Mod::Alt => 0x12,
+            Mod::Shift => 0x10,
+            Mod::Meta => 0x5B,
+        })
+        .collect()
+}
+
 impl Os {
     pub fn new() -> Os {
         Os::default()
@@ -287,12 +305,36 @@ impl Os {
         win32::root_at(x, y).map(win32::pid).filter(|&p| p != 0)
     }
 
-    pub fn click(&self, x: f64, y: f64, button: Button, clicks: u32) -> Result<(), String> {
-        win32::click(x, y, button, clicks)
+    pub fn click(&self, x: f64, y: f64, button: Button, clicks: u32, held: &[Mod]) -> Result<(), String> {
+        win32::click(x, y, button, clicks, &modifiers(held))
     }
 
-    pub fn drag(&self, from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
-        win32::drag(from, to)
+    pub fn drag(&self, from: (f64, f64), to: (f64, f64), button: Button, held: &[Mod]) -> Result<(), String> {
+        win32::drag(from, to, button, &modifiers(held))
+    }
+
+    pub fn move_to(&self, x: f64, y: f64) -> Result<(), String> {
+        win32::move_to(x, y)
+    }
+
+    /// Windows apps draw their own menus, so there's no common way in.
+    pub fn menu(&self, _window: &Window, _names: &[String]) -> Result<(), String> {
+        Err("Menu paths work on a Mac only. Click the menu by its name, then the item.".into())
+    }
+
+    /// Windows apps build their tree when it's first read; nothing to do ahead.
+    pub fn warm(&self) {}
+
+    pub fn rest(&self) {}
+
+    /// Brings the first window that isn't likh's to the front.
+    pub fn step_aside(&self) -> Result<(), String> {
+        let own = std::process::id();
+        let next = win32::app_windows()
+            .into_iter()
+            .find(|&h| win32::pid(h) != own && !win32::minimized(h))
+            .ok_or("No other app has a window open.")?;
+        self.activate(&RunningApp { label: win32::title(next), hwnd: win32::raw(next) })
     }
 
     /// Ok(None) when the control doesn't open and close.
@@ -321,17 +363,13 @@ impl Os {
 
     pub fn press_combo(&self, combo: &Combo) -> Result<(), String> {
         let (key, extended) = vk(combo.key).ok_or("that key has no Windows key code")?;
-        let mods: Vec<u16> = combo
-            .mods
-            .iter()
-            .map(|m| match m {
-                Mod::Ctrl => 0x11,
-                Mod::Alt => 0x12,
-                Mod::Shift => 0x10,
-                Mod::Meta => 0x5B,
-            })
-            .collect();
-        win32::chord(&mods, key, extended)
+        win32::chord(&modifiers(&combo.mods), key, extended)
+    }
+
+    /// One half of a key press, for a key that's held.
+    pub fn key_down(&self, combo: &Combo, down: bool) -> Result<(), String> {
+        let (key, extended) = vk(combo.key).ok_or("that key has no Windows key code")?;
+        win32::half_chord(&modifiers(&combo.mods), key, extended, down)
     }
 
     pub fn modifiers_down(&self) -> bool {

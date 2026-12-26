@@ -304,3 +304,18 @@ fn a_silent_start_leaves_nothing_to_catch_up_on() {
         assert!(queue.len() <= FRAME * 8);
     }
 }
+
+#[test]
+fn a_picked_model_is_used_unless_codex_says_it_isnt_there() {
+    use crate::session::offered;
+    let list = serde_json::json!([
+        { "id": "quick", "serviceTiers": [{ "id": "priority" }] },
+        { "id": "plain", "serviceTiers": [] },
+    ]);
+    assert_eq!(offered("quick", Some(&list)), Some(true));
+    assert_eq!(offered("plain", Some(&list)), Some(false), "no fast lane to ask for");
+    assert_eq!(offered("gone", Some(&list)), None);
+    // No list yet, or one that failed: the call doesn't wait, and tries it.
+    assert_eq!(offered("quick", None), Some(true));
+    assert_eq!(offered("quick", Some(&serde_json::Value::Null)), Some(true));
+}

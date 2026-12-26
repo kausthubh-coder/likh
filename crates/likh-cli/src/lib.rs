@@ -30,30 +30,49 @@ fn folders() -> Vec<PathBuf> {
     dirs
 }
 
-fn native_in(folder: &Path) -> Option<PathBuf> {
-    let root = folder.join("node_modules/@openai/codex");
-    let (pkg, triplet) = if cfg!(target_arch = "aarch64") {
-        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
-    } else {
-        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+/// The native program inside npm's `@openai/codex` package at `root`.
+fn native_in(root: &Path) -> Option<PathBuf> {
+    let arm = cfg!(target_arch = "aarch64");
+    let (pkg, triplet) = match (cfg!(windows), cfg!(target_os = "macos"), arm) {
+        (true, _, true) => ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        (true, _, false) => ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+        (_, true, true) => ("codex-darwin-arm64", "aarch64-apple-darwin"),
+        (_, true, false) => ("codex-darwin-x64", "x86_64-apple-darwin"),
+        (_, _, true) => ("codex-linux-arm64", "aarch64-unknown-linux-musl"),
+        (_, _, false) => ("codex-linux-x64", "x86_64-unknown-linux-musl"),
     };
-    let package = root.join("node_modules/@openai").join(pkg);
-    [package, root]
+    let exe = if cfg!(windows) { "codex.exe" } else { "codex" };
+    [root.join("node_modules/@openai").join(pkg), root.with_file_name(pkg), root.to_path_buf()]
         .into_iter()
         .flat_map(|dir| {
             let vendor = dir.join("vendor").join(triplet);
-            [vendor.join("bin/codex.exe"), vendor.join("codex/codex.exe")]
+            [vendor.join("bin").join(exe), vendor.join("codex").join(exe)]
         })
         .find(|path| path.is_file())
 }
 
+/// npm's `codex` is a link to a Node script, and an app opened from the Finder
+/// has no `node` on its PATH, so the script dies with "env: node: No such file
+/// or directory". This is the native program it would have started.
+fn behind_script(launcher: &Path) -> Option<PathBuf> {
+    let script = launcher.canonicalize().ok()?;
+    if script.file_name()? != "codex.js" {
+        return None;
+    }
+    native_in(script.parent()?.parent()?)
+}
+
+/// `file` on PATH, or where installers put it.
+pub fn find(file: &str) -> Option<PathBuf> {
+    folders().into_iter().map(|dir| dir.join(file)).find(|path| path.is_file())
+}
+
 pub fn codex() -> Option<PathBuf> {
-    let dirs = folders();
-    let exe = if cfg!(windows) { "codex.exe" } else { "codex" };
-    dirs.iter()
-        .map(|dir| dir.join(exe))
-        .find(|p| p.is_file())
-        .or_else(|| if cfg!(windows) { dirs.iter().find_map(|dir| native_in(dir)) } else { None })
+    if cfg!(windows) {
+        return find("codex.exe")
+            .or_else(|| folders().iter().find_map(|dir| native_in(&dir.join("node_modules/@openai/codex"))));
+    }
+    find("codex").map(|launcher| behind_script(&launcher).unwrap_or(launcher))
 }
 
 pub fn claude_npm() -> Option<PathBuf> {
@@ -98,5 +117,44 @@ pub fn configure_t3_cli(command: &mut std::process::Command, program: &Path) {
             let root = std::env::var_os("T3CODE_HOME").map(PathBuf::from).unwrap_or_else(|| dir.join(".t3"));
             command.env("T3CODE_CLI_PATH", root.join("bin/t3.cmd")).env("T3CODE_HOME", root);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, "").expect("file");
+    }
+
+    #[test]
+    fn npms_launcher_script_gives_way_to_the_native_program_it_starts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let modules = dir.path().canonicalize().expect("real path").join("lib/node_modules/@openai");
+        write(&modules.join("codex/bin/codex.js"));
+        let launcher = dir.path().join("codex");
+        std::os::unix::fs::symlink(modules.join("codex/bin/codex.js"), &launcher).expect("link");
+        // No native program for this machine: nothing to swap in, so `codex()` keeps the launcher.
+        assert_eq!(behind_script(&launcher), None);
+
+        let (os, triplet) =
+            if cfg!(target_os = "macos") { ("darwin", "apple-darwin") } else { ("linux", "unknown-linux-musl") };
+        let (short, long) = if cfg!(target_arch = "aarch64") { ("arm64", "aarch64") } else { ("x64", "x86_64") };
+        let native = format!("codex-{os}-{short}/vendor/{long}-{triplet}/bin/codex");
+        // Hoisted beside it, then npm's own nesting, which wins.
+        write(&modules.join(&native));
+        assert_eq!(behind_script(&launcher), Some(modules.join(&native)));
+        let nested = modules.join("codex/node_modules/@openai").join(&native);
+        write(&nested);
+        assert_eq!(behind_script(&launcher), Some(nested));
+    }
+
+    #[test]
+    fn a_native_codex_is_used_as_it_is() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(&dir.path().join("codex"));
+        assert_eq!(behind_script(&dir.path().join("codex")), None);
     }
 }

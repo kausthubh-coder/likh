@@ -30,7 +30,7 @@ fn reading_apps_without_the_accessibility_permission_fails_closed() {
     if !ffi::ax_trusted() {
         assert_eq!(os.focused().err().as_deref(), Some(PERMISSION));
         assert_eq!(os.type_text("x").err().as_deref(), Some(PERMISSION), "no typing without the permission");
-        assert_eq!(os.click(1.0, 1.0, Button::Left, 1).err().as_deref(), Some(PERMISSION), "no clicks without it");
+        assert_eq!(os.click(1.0, 1.0, Button::Left, 1, &[]).err().as_deref(), Some(PERMISSION), "no clicks without it");
     }
 }
 
@@ -39,15 +39,7 @@ fn a_picture_without_screen_recording_fails_closed() {
     if ffi::screen_capture_allowed() {
         return; // A Mac with the permission would capture for real; this test only checks the refusal.
     }
-    let own = Ax::application(std::process::id() as i32).expect("own app element");
-    let window = Window {
-        pid: std::process::id(),
-        app: "test".into(),
-        title: String::new(),
-        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-        ax: own,
-        number: Some(1),
-    };
+    let window = own_window(Rect::new(0.0, 0.0, 10.0, 10.0));
     assert_eq!(Os::new().capture(&window, &window.rect).err().as_deref(), Some(CAPTURE_PERMISSION));
 }
 
@@ -160,4 +152,44 @@ fn roles_map_to_the_shared_vocabulary_and_password_fields_are_secure() {
     assert_eq!(role_of("AXRadioButton", "AXTabButton"), "tab");
     assert_eq!(role_of("AXMenuButton", ""), "button");
     assert_eq!(role_of("AXGroup", ""), "other");
+}
+
+fn own_window(rect: Rect) -> Window {
+    Window {
+        pid: std::process::id(),
+        app: "test".into(),
+        title: String::new(),
+        rect,
+        ax: Ax::application(std::process::id() as i32).expect("own app element"),
+        number: Some(1),
+        bare: false,
+    }
+}
+
+#[test]
+fn a_pixel_in_a_picture_is_the_same_spot_after_the_window_moved_but_not_after_it_was_resized() {
+    // A 1600x900 window at (100, 50), shown to the model at 800x450.
+    let area = Rect::new(100.0, 50.0, 1600.0, 900.0);
+    let shot = crate::Shot { window: own_window(area), area, per_px: 2.0 };
+    assert_eq!(shot.on_screen(&area, 1.0, 400.0, 225.0), Ok((900.0, 500.0)));
+    let moved = Rect::new(130.0, 40.0, 1600.0, 900.0);
+    assert_eq!(shot.on_screen(&moved, 1.0, 400.0, 225.0), Ok((930.0, 490.0)));
+    assert!(shot.on_screen(&Rect::new(100.0, 50.0, 1200.0, 900.0), 1.0, 1.0, 1.0).is_err(), "resized");
+    assert!(shot.on_screen(&area, 1.0, 801.0, 10.0).is_err(), "off the picture");
+}
+
+#[test]
+fn a_browser_and_an_electron_app_are_told_apart_by_where_their_renderer_sits() {
+    let dir = std::env::temp_dir().join(format!("likh-web-app-{}", std::process::id()));
+    let make = |path: &str| std::fs::create_dir_all(dir.join(path)).expect("folders");
+    make(
+        "Browser.app/Contents/Frameworks/Browser Framework.framework/Versions/1.2/Helpers/Browser Helper (Renderer).app",
+    );
+    make("Editor.app/Contents/Frameworks/Editor Helper (Renderer).app");
+    make("Notes.app/Contents/Frameworks/Sparkle.framework/Versions/B");
+    let kind = |app: &str| web_app(&dir.join(format!("{app}.app/Contents/MacOS/{app}")).to_string_lossy());
+    assert_eq!(kind("Browser"), Some(Web::Browser));
+    assert_eq!(kind("Editor"), Some(Web::Electron));
+    assert_eq!(kind("Notes"), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -305,6 +305,151 @@ pub fn risky_word(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Programs for making things, where "Run" and "Reset" are the daily work and
+/// act on the person's own project.
+const WORKSHOPS: &[&str] = &[
+    "code",
+    "visual studio code",
+    "cursor",
+    "windsurf",
+    "zed",
+    "xcode",
+    "android studio",
+    "intellij idea",
+    "pycharm",
+    "webstorm",
+    "clion",
+    "rider",
+    "goland",
+    "sublime text",
+    "unity",
+    "unreal editor",
+    "unrealeditor",
+    "godot",
+    "blender",
+    "roblox studio",
+    "robloxstudio",
+    "gamemaker",
+    "logic pro",
+    "garageband",
+    "ableton live",
+    "fl studio",
+    "figma",
+];
+
+fn is_workshop(app: &str) -> bool {
+    let app = app.trim().to_lowercase();
+    // "Unity 6.2", "Godot_v4.6", "Ableton Live 12 Suite": the version comes after.
+    WORKSHOPS.iter().any(|name| {
+        app.strip_prefix(name).is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphabetic() || c == '-'))
+    })
+}
+
+/// The word in a control's name that makes likh ask before pressing it. The
+/// person wants likh to act as they speak, so it's only what can't be taken
+/// back: opening a mail to forward isn't, sending it is.
+pub fn asks_first(name: &str, app: &str) -> Option<&'static str> {
+    let word = risky_word(name)?;
+    let harmless = matches!(word, "forward" | "format")
+        || (is_workshop(app) && matches!(word, "run" | "execute" | "reset" | "restart" | "format"));
+    // "Run and send": a second word may still be one that matters.
+    let others = || {
+        let left = name.to_lowercase().replace(word, " ");
+        risky_word(&left).filter(|w| *w != word)
+    };
+    if harmless { others() } else { Some(word) }
+}
+
+/// A field whose Enter, or a line break typed into it, sends what's in it to
+/// other people.
+pub fn sends_on_enter(app: &str, title: &str, field: &str) -> bool {
+    const CHATS: &[&str] = &[
+        "messages",
+        "slack",
+        "discord",
+        "whatsapp",
+        "telegram",
+        "signal",
+        "messenger",
+        "teams",
+        "microsoft teams",
+        "instagram",
+        "wechat",
+        "line",
+        "viber",
+        "zoom",
+        "zoom workplace",
+    ];
+    let words = |t: &str| -> Vec<String> {
+        t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+    };
+    let chat = |t: &str| CHATS.contains(&t.trim().to_lowercase().as_str());
+    // A browser's title is "Direct messages - Slack - Google Chrome".
+    chat(app)
+        || title.split(['-', '|', '–', '—', '•', '·']).any(chat)
+        || words(field).iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "message"
+                    | "messages"
+                    | "reply"
+                    | "comment"
+                    | "comments"
+                    | "tweet"
+                    | "post"
+                    | "recipient"
+                    | "recipients"
+            )
+        })
+}
+
+/// A combo `classify_combo` isn't sure of runs anyway, unless it can't be
+/// taken back here. `sends`: the keyboard is where Enter sends something.
+/// `files`: a file manager is in front.
+pub fn combo_asks(combo: &Combo, platform: Platform, sends: bool, files: bool) -> bool {
+    use Key::{Backspace, Char, Delete, Enter, F};
+    let has = |m| combo.mods.contains(&m);
+    match platform {
+        // Quitting takes unsaved work in some apps.
+        Platform::Macos if has(Mod::Meta) && combo.key == Char('q') => return true,
+        Platform::Windows if has(Mod::Alt) && combo.key == F(4) => return true,
+        // Windows' own shortcuts reach past the app in front.
+        Platform::Windows if has(Mod::Meta) => return true,
+        _ => {}
+    }
+    match combo.key {
+        Enter => sends,
+        // Mail's own "send" shortcut.
+        Char('d') => sends && has(Mod::Meta) && has(Mod::Shift),
+        Delete | Backspace => files,
+        _ => false,
+    }
+}
+
+/// Apps whose windows are never sent as a picture without a yes: their
+/// secrets aren't only in password fields.
+pub fn keeps_secrets(app: &str) -> bool {
+    let app = app.to_lowercase();
+    ["1password", "bitwarden", "lastpass", "dashlane", "keepass", "keychain access", "passwords", "proton pass"]
+        .iter()
+        .any(|name| app.starts_with(name))
+}
+
+/// Keys held during a click or a drag: `"shift"`, `"cmd+alt"`.
+pub fn parse_held(text: &str) -> Result<Vec<Mod>, String> {
+    let mut mods = text
+        .to_ascii_lowercase()
+        .split('+')
+        .map(|w| {
+            parse_mod(w.trim())
+                .ok_or_else(|| format!("\"{}\" can't be held with the mouse: use ctrl, alt, shift or cmd", w.trim()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    mods.sort();
+    mods.dedup();
+    Ok(mods)
+}
+
 /// Leaves text selected, so what's typed next takes its place.
 pub fn selects(combo: &Combo, platform: Platform) -> bool {
     use Key::{Char, Down, End, Home, Left, PageDown, PageUp, Right, Up};
@@ -619,6 +764,63 @@ mod tests {
             Ok(c) => classify_combo(&c, p),
             Err(e) => panic!("{keys}: {e}"),
         }
+    }
+
+    #[test]
+    fn only_what_cannot_be_taken_back_asks_first() {
+        for (name, app, asks) in [
+            ("Send", "Slack", true),
+            ("Delete account", "Google Chrome", true),
+            ("Buy now", "Safari", true),
+            ("Install", "Code", true),
+            ("Run", "Google Chrome", true),
+            ("Run Project", "Godot", false),
+            ("Run and Debug", "Visual Studio Code", false),
+            ("Reset", "Unity 6.2", false),
+            ("Run and delete", "Code", true),
+            // Not the editor: a site called "Code..." or a helper named after it.
+            ("Run", "Codecademy", true),
+            ("Forward", "Google Chrome", false),
+            ("Forward and send", "Mail", true),
+            ("Play", "Spotify", false),
+        ] {
+            assert_eq!(asks_first(name, app).is_some(), asks, "{name} in {app}");
+        }
+    }
+
+    #[test]
+    fn keys_run_as_they_are_asked_for_except_the_ones_that_send_quit_or_delete_files() {
+        let asks = |keys: &str, p, sends, files| combo_asks(&parse_combo(keys).expect(keys), p, sends, files);
+        for keys in ["w", "space", "f5", "cmd+s", "cmd+r", "cmd+w", "cmd+shift+p", "enter", "cmd+enter", "delete"] {
+            assert!(!asks(keys, Platform::Macos, false, false), "{keys}");
+        }
+        for keys in ["enter", "cmd+enter", "cmd+shift+d"] {
+            assert!(asks(keys, Platform::Macos, true, false), "{keys} sends");
+        }
+        assert!(asks("cmd+q", Platform::Macos, false, false));
+        assert!(asks("cmd+backspace", Platform::Macos, false, true));
+        assert!(asks("alt+f4", Platform::Windows, false, false));
+        assert!(asks("delete", Platform::Windows, false, true));
+        assert!(asks("win+d", Platform::Windows, false, false));
+        assert!(!asks("ctrl+s", Platform::Windows, false, false));
+    }
+
+    #[test]
+    fn enter_sends_in_a_chat_and_nowhere_else() {
+        assert!(sends_on_enter("Slack", "general", ""));
+        assert!(sends_on_enter("Google Chrome", "Sam | Discord", "Text"));
+        assert!(sends_on_enter("Google Chrome", "Instagram", "Message..."));
+        assert!(sends_on_enter("Safari", "A video", "Add a comment"));
+        assert!(!sends_on_enter("Visual Studio Code", "main.rs", "Editor content"));
+        assert!(!sends_on_enter("Google Chrome", "YouTube", "Search"));
+        assert!(!sends_on_enter("Godot", "player.gd", ""));
+    }
+
+    #[test]
+    fn only_modifiers_are_held_with_the_mouse() {
+        assert_eq!(parse_held("shift"), Ok(vec![Mod::Shift]));
+        assert_eq!(parse_held("cmd+alt"), Ok(vec![Mod::Alt, Mod::Meta]));
+        assert!(parse_held("w").is_err());
     }
 
     #[test]
