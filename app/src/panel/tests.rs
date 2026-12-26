@@ -58,7 +58,7 @@ fn shortcuts_open_first_with_every_key_and_button() {
     // The caps themselves are drawn on a canvas; the line under them and Change are widgets.
     assert!(shows(&f.panel, "Hold to talk, or tap to start.") && shows(&f.panel, "Change"));
     assert!(!f.panel.keys.moving(), "at rest the shortcut asks for no frames");
-    for row in ["Mouse button", "Command key", "Its mouse button", "Paste last dictation"] {
+    for row in ["Mouse button", "Live shortcut", "Live mouse button", "Paste last dictation"] {
         assert!(shows(&f.panel, row), "{row}");
     }
 }
@@ -190,8 +190,9 @@ fn clean_up_is_off_until_switched_on_and_says_what_it_needs() {
     let _ui = test_ui::lock();
     let mut f = panel();
     press(&mut f.panel, "Transcription");
-    // Never this machine's own sign-in: first none, then a made-up one.
+    // Never this machine's own sign-in or allowance: first none, then a made-up one.
     f.panel.codex = CodexStatus::SignedOut;
+    f.panel.allowance = None;
     assert!(shows(&f.panel, "Needs Codex signed in, whichever engine you pick."));
     f.panel.codex = CodexStatus::Connected(crate::codex_auth::Account {
         email_hint: Some("t\u{2022}\u{2022}\u{2022}@example.com".into()),
@@ -338,7 +339,7 @@ fn brand_board_panel() {
         ("dictation", Tab::Dictation, Engine::Codex),
         ("transcription", Tab::Transcription, Engine::Codex),
         ("transcription-groq", Tab::Transcription, Engine::Groq),
-        ("commands", Tab::Commands, Engine::Codex),
+        ("live", Tab::Live, Engine::Codex),
         ("dictionary", Tab::Dictionary, Engine::Codex),
         ("history", Tab::History, Engine::Codex),
         ("app", Tab::App, Engine::Codex),
@@ -506,7 +507,7 @@ fn hands_free_quiet_stop_is_picked_and_saved() {
 fn each_command_group_shows_its_phrases_and_switches_alone() {
     let _ui = test_ui::lock();
     let mut f = panel();
-    press(&mut f.panel, "Commands");
+    press(&mut f.panel, "Dictation");
     assert!(shows(&f.panel, "\u{201c}new paragraph\u{201d}"));
     assert!(!shows(&f.panel, "\u{201c}question mark\u{201d}"), "punctuation starts off, its phrases hidden");
     let _ = f.panel.update(Message::CommandGroup(Group::Punctuation, true));
@@ -519,7 +520,7 @@ fn each_command_group_shows_its_phrases_and_switches_alone() {
 fn spoken_commands_off_hides_every_group() {
     let _ui = test_ui::lock();
     let mut f = panel();
-    press(&mut f.panel, "Commands");
+    press(&mut f.panel, "Dictation");
     let _ = f.panel.update(Message::Commands(false));
     assert!(shows(&f.panel, "Off. Everything you say is typed as you said it."));
     assert!(!shows(&f.panel, "Lines and lists"));
@@ -558,10 +559,10 @@ fn every_tab_has_the_update_button_next_to_the_version() {
         version: "0.1.0-alpha.7".into(),
         installer: "C:/Users/someone/AppData/Local/likh/updates/likh-setup-0.1.0-alpha.7.exe".into(),
     });
-    press(&mut f.panel, "Commands");
+    press(&mut f.panel, "Live");
     assert!(shows(&f.panel, "v0.1.0-alpha.7 ready"));
     let mut ui = simulator(f.panel.view());
-    ui.click(iced::widget::Id::new(UPDATE)).expect("the update button on Commands");
+    ui.click(iced::widget::Id::new(UPDATE)).expect("the update button on Live");
     assert!(ui.into_messages().any(|message| matches!(message, Message::Restart)));
 }
 
@@ -758,18 +759,33 @@ fn seed_actions(f: &Fixture) {
     }
 }
 
-/// Commands, on the command key's half: what the pill's Review and Details open.
+/// An explicit Review link keeps saved files accessible after the shortcut changes.
 fn open_command_key(panel: &mut Panel) {
-    let _ = panel.update(Message::Tab(Tab::Commands));
-    let _ = panel.update(Message::CommandsView(CommandsView::CommandKey));
+    let _ = panel.update(Message::Tab(Tab::Review));
 }
 
 #[test]
-fn commands_holds_both_kinds_and_says_what_each_group_does_even_when_on() {
+fn live_has_its_own_shortcut_and_independent_context_switches() {
     let _ui = test_ui::lock();
     let mut f = panel();
-    press(&mut f.panel, "Commands");
-    assert!(shows(&f.panel, "While dictating") && shows(&f.panel, "With the command key"));
+    press(&mut f.panel, "Live");
+    for label in ["Live shortcut", "Apps and browser", "Coding sessions", "Draw on screen"] {
+        assert!(shows(&f.panel, label), "{label}");
+    }
+    assert!(!shows(&f.panel, "Commands") && !shows(&f.panel, "Command key"));
+    let _ = f.panel.update(Message::LiveDesktop(false));
+    let _ = f.panel.update(Message::LiveSessions(false));
+    let saved = Settings::load_from(&f.dir.path().join("settings.json"));
+    assert!(!saved.live_desktop && !saved.live_sessions && saved.live_visuals);
+    assert_eq!(saved.action_key, Some(hotkey::ACTION_KEY));
+}
+
+#[test]
+fn dictation_keeps_its_formatting_and_review_preserves_saved_files() {
+    let _ui = test_ui::lock();
+    let mut f = panel();
+    press(&mut f.panel, "Dictation");
+    assert!(shows(&f.panel, "Dictation phrases") && !shows(&f.panel, "With the command key"));
     // On by default, and its explanation still shows: three chips that all say "undo" never said where.
     assert!(shows(&f.panel, "Take it back"));
     assert!(shows(
@@ -777,13 +793,13 @@ fn commands_holds_both_kinds_and_says_what_each_group_does_even_when_on() {
         "Alone, it undoes the last paste in the app it landed in. After a sentence, it drops that sentence."
     ));
     assert!(shows(&f.panel, "\u{201c}delete that\u{201d}"));
-    press(&mut f.panel, "With the command key");
-    assert!(shows(&f.panel, "Command key") && shows(&f.panel, "Hold it and say a command."));
+    open_command_key(&mut f.panel);
+    assert!(!shows(&f.panel, "Command key"));
     assert!(shows(&f.panel, "Your commands") && shows(&f.panel, "New command"));
     // The starters a new folder gets: ones anyone can use.
     assert!(shows(&f.panel, "Search the web") && shows(&f.panel, "Open a site") && shows(&f.panel, "Make this"));
     assert!(!shows(&f.panel, "New T3 thread"), "the T3 Code starter is an example until renamed");
-    press(&mut f.panel, "While dictating");
+    press(&mut f.panel, "Dictation");
     assert!(shows(&f.panel, "Lines and lists"));
 }
 
@@ -807,6 +823,8 @@ fn actions_lists_every_file_and_flags_the_broken_and_the_unapproved() {
         &f.panel,
         "run-tests.toml:5 unknown field `runn`, expected one of `paste`, `keys`, `open`, `wait`, `ask`, `run`"
     ));
+    assert!(!shows(&f.panel, "Ctrl+Shift+Space"), "the review page must not claim the Live shortcut");
+    press(&mut f.panel, "Live");
     assert!(shows(&f.panel, "Ctrl+Shift+Space"));
 }
 
@@ -855,7 +873,7 @@ fn new_action_writes_a_file_that_works_on_the_next_press() {
     }
     assert!(shows(&f.panel, "saves pause-music.toml"));
     press(&mut f.panel, "Save");
-    assert!(shows(&f.panel, "Saved pause-music.toml. Hold the command key and say it."));
+    assert!(shows(&f.panel, "Saved pause-music.toml."));
     let catalog = crate::actions::Catalog::load(&f.dir.path().join("actions"));
     let found = crate::actions::matcher::find(&catalog.actions, "Pause the music.").expect("it matches");
     assert_eq!(catalog.actions[found.action].name, "Pause music");

@@ -5,7 +5,7 @@ fn main() {
         winresource::WindowsResource::new()
             .set_icon("assets/icon.ico")
             .set("ProductName", "likh")
-            .set("FileDescription", "likh — Talk. It types.")
+            .set("FileDescription", "Likh 2.0 — Dictation and Live")
             .compile()
             .expect("compile the Windows app icon and version information");
     }

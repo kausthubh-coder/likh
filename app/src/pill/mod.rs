@@ -23,6 +23,7 @@ use tiny_skia::{
     Transform,
 };
 
+pub mod live;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -216,6 +217,7 @@ fn message_right(fix: Option<Fix>) -> f32 {
 enum Command {
     Show(Show),
     Level(f32),
+    Paint(live::Plane, Vec<live::Frame>),
 }
 
 /// A handle to the pill. Cheap to clone; every clone talks to the same window.
@@ -247,10 +249,9 @@ impl Pill {
         }
         #[cfg(target_os = "macos")]
         {
-            // The macOS pill shows every state but takes no clicks (pill/macos.rs).
-            let _ = (dictation, ui);
+            let _ = ui;
             let (tx, rx) = std::sync::mpsc::channel();
-            match macos::spawn(rx) {
+            match macos::spawn(rx, dictation) {
                 Ok(()) => Self { commands: Some(tx) },
                 Err(reason) => {
                     crate::diagnostics::error("pill", format!("no pill on screen: {reason}"));
@@ -272,6 +273,14 @@ impl Pill {
             #[cfg(target_os = "windows")]
             waker: None,
         }
+    }
+
+    pub fn available(&self) -> bool {
+        self.commands.is_some()
+    }
+
+    pub fn paint(&self, plane: live::Plane, frames: Vec<live::Frame>) {
+        self.send(Command::Paint(plane, frames));
     }
 
     pub fn show(&self, show: Show) {

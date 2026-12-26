@@ -44,6 +44,10 @@ pub const NO_VOICE_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
+    /// Press once to enter a conversation. Release never ends Live.
+    Live,
+    LiveTap(crate::pill::live::Tap),
+    LiveEnded(u64),
     /// The shortcut went down (or `likh ctl start`).
     Hold,
     /// The action key went down (or `likh ctl action-start`): what's said next runs an action.
@@ -659,6 +663,7 @@ fn run(
 ) {
     let mut dictation = Dictation::default();
     let mut running = Running::default();
+    let mut live: Option<crate::live::Active> = None;
     let mut released: Option<(Instant, f32)> = None;
     let kept: Kept = Arc::default();
     // The window the last paste landed in: "scratch that" undoes only there.
@@ -678,7 +683,50 @@ fn run(
                 Err(_) => return,
             }
         };
-        // The action key and Esc reach a running action first: they confirm, report it busy, or stop it.
+        // The Live key toggles; the dictation key takes the mic back. A stale
+        // close notification from an older call can never stop a new one.
+        match input {
+            Input::LiveEnded(id) => {
+                if live.as_ref().is_some_and(|call| call.id == id) {
+                    live = None;
+                }
+                continue;
+            }
+            Input::LiveTap(tap) => {
+                if let Some(call) = &live {
+                    call.tap(tap);
+                }
+                continue;
+            }
+            Input::Live => {
+                if let Some(call) = &live {
+                    call.tap(crate::pill::live::Tap::Stop);
+                } else if dictation.phase() == Phase::Idle && runner.busy().is_none() {
+                    let chosen = settings.read().map(|s| s.clone()).unwrap_or_default();
+                    match crate::live::Active::start(tx.clone(), pill.clone(), &chosen) {
+                        Ok(call) => live = Some(call),
+                        Err(reason) => pill.show(Show::Error(reason)),
+                    }
+                }
+                continue;
+            }
+            Input::Hold if live.is_some() => {
+                if live.as_ref().is_some_and(|call| call.finish_before_dictation()) {
+                    live = None;
+                } else {
+                    continue;
+                }
+            }
+            Input::Cancel | Input::Stop if live.is_some() => {
+                if let Some(call) = &live {
+                    call.tap(crate::pill::live::Tap::Stop);
+                }
+                continue;
+            }
+            _ if live.is_some() => continue,
+            _ => {}
+        }
+        // Only explicit legacy CLI actions reach the file-based action runner.
         match &input {
             Input::ActionHold if runner.confirm() => continue,
             Input::ActionHold if dictation.phase() == Phase::Idle => {

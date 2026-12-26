@@ -12,7 +12,7 @@ export const cargoEnv = {
 };
 
 if (import.meta.main) {
-  const result = spawnSync("cargo", process.argv.slice(2), { stdio: "inherit", env: cargoEnv, shell: false });
+  const result = spawnSync("cargo", process.argv.slice(2), { windowsHide: true, stdio: "inherit", env: cargoEnv, shell: false });
   if (result.error) {
     console.error(`Couldn't run cargo: ${result.error.message}. Install Rust from https://rustup.rs, then run bun run setup.`);
     process.exit(1);

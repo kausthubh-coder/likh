@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["app"]
+members = ["app", "crates/likh-cli", "crates/likh-echo", "crates/likh-voice", "crates/likh-sessions", "crates/likh-desktop", "crates/likh-t3"]
+default-members = ["app"]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +16,11 @@ all = { level = "deny", priority = -1 }
 dbg_macro = "deny"
 todo = "deny"
 unwrap_used = "deny"
+
+# The echo canceller runs on every mic buffer of a Live call: unoptimised it
+# took 16.7% of a core against 1.1% (crates/likh-echo/README.md, Cost).
+[profile.dev.package.likh-echo]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

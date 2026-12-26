@@ -79,6 +79,9 @@ fn what_you_save_is_what_you_load() {
         mouse: MouseTrigger::Forward,
         action_key: None,
         action_mouse: MouseTrigger::Back,
+        live_desktop: false,
+        live_sessions: false,
+        live_visuals: true,
         mode: Mode::Tap,
         engine: Engine::Groq,
         microphone: Some(crate::microphone::Choice {

@@ -1,13 +1,20 @@
 [package]
 name = "likh"
-version = "0.1.0-alpha.14"
-description = "Native dictation that types with your Codex plan."
+version = "2.0.0-alpha.1"
+description = "Native dictation and a live voice companion for apps and coding sessions."
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# A side-by-side build never borrows the installed app's home, pipe or startup entry.
+live-preview = []
+
 [dependencies]
+likh-desktop = { path="../crates/likh-desktop" }
+likh-voice = { path="../crates/likh-voice" }
+likh-sessions = { path="../crates/likh-sessions" }
 # Software rendering only (tiny-skia). The wgpu renderer idled at 229-313 MB
 # against 7 MB for tiny-skia on the same window (docs/plan.md, Measured so far).
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "thread-pool", "smol", "canvas"] }
@@ -65,6 +72,8 @@ dispatch2 = "0.3"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
   "NSAccessibility",
+  "NSButton",
+  "NSButtonCell",
   "NSCell",
   "NSColor",
   "NSControl",

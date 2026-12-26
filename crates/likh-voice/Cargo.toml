@@ -1,0 +1,47 @@
+[package]
+name = "likh-voice"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Live voice for likh: Codex app-server over stdio, WebRTC (str0m) with Opus, cpal audio."
+
+[dependencies]
+likh-cli = {path = "../likh-cli"}
+likh-echo = {path = "../likh-echo"}
+str0m = { version = "=0.26.0", default-features = false }
+opus = "=0.4.0"
+serde_json = "1"
+cpal = "0.18"
+hound = "3"
+toml = "1"
+# ElevenLabs Agents: one WebSocket over the rustls (ring) likh already ships for ureq.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+base64 = "0.23"
+ureq = { version = "3", features = ["json"] }
+
+# Platform crypto for DTLS/SRTP: nothing extra to ship on macOS or Windows.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["apple-crypto"] }
+
+[target.'cfg(windows)'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["wincrypto"] }
+
+# Linux only builds for CI and cloud checks; pure Rust so it needs no system libraries.
+[target.'cfg(all(not(windows), not(target_vendor = "apple")))'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+
+# Runs whole sessions against a fake Codex (this test binary plays it).
+[[test]]
+name = "session"
+harness = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"

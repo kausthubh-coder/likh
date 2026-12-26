@@ -185,7 +185,7 @@ impl Panel {
                     Ok(path) => {
                         self.load_actions();
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        self.notice = Some((format!("Saved {name}. Hold the command key and say it."), Tone::Success));
+                        self.notice = Some((format!("Saved {name}."), Tone::Success));
                     }
                     Err(why) => self.notice = Some((format!("Not saved: {why}"), Tone::Danger)),
                 }
@@ -205,8 +205,8 @@ impl Panel {
         }
     }
 
-    /// The command key and its mouse button, on Shortcuts.
-    pub(super) fn command_key_lines(&self, p: &Palette) -> Vec<Line<'_>> {
+    /// Retain the saved key and mouse settings when upgrading to Live.
+    pub(super) fn live_key_lines(&self, p: &Palette) -> Vec<Line<'_>> {
         let chosen = self.chosen();
         let picking = self.capturing.is_some() && self.picking == Picking::ActionKey;
         let (what, control): (&str, Element<'_, super::Message>) = match chosen.action_key {
@@ -215,7 +215,7 @@ impl Panel {
                 if hotkey::action_key_taken() {
                     "Another app has these keys. Change them."
                 } else {
-                    "Hold and say a command."
+                    "Tap to talk. Tap again to stop."
                 },
                 row![
                     key_chip(p, keys),
@@ -230,32 +230,15 @@ impl Panel {
         };
         let mouse_options = MouseTrigger::ALL.map(|trigger| (trigger, trigger.name()));
         vec![
-            Line::plain(named(p, "Command key", Some(what)), control),
+            Line::plain(named(p, "Live shortcut", Some(what)), control),
             Line::plain(
-                named(p, "Its mouse button", None),
+                named(p, "Live mouse button", None),
                 segmented(&mouse_options, chosen.action_mouse, |t| act(Message::Mouse(t))),
             ),
         ]
     }
 
     fn actions_list(&self, p: &Palette) -> Element<'_, super::Message> {
-        let chosen = self.chosen();
-        // Changing it lives on Shortcuts, with every other key.
-        let (what, control): (&str, Element<'_, super::Message>) = match chosen.action_key {
-            Some(keys) => (
-                if hotkey::action_key_taken() {
-                    "Another app has these keys. Change them."
-                } else {
-                    "Hold it and say a command."
-                },
-                row![key_chip(p, keys), link(p, "Change", super::Message::Tab(super::Tab::Shortcuts))]
-                    .spacing(space::S3)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ),
-            None => ("Off", link(p, "Turn on", super::Message::Tab(super::Tab::Shortcuts))),
-        };
-        let keys = group(p, vec![Line::plain(named(p, "Command key", Some(what)), control)]);
         let top = row![
             label(p, "Your commands"),
             Space::new().width(Length::Fill),
@@ -288,9 +271,8 @@ impl Panel {
             group(p, rows)
         };
         column![
-            keys,
             column![top, list].spacing(space::S2),
-            hint(p, "Say it your way: when no phrase matches, ChatGPT picks the closest command. Each is a file in the folder; a program runs only after you approve it here."),
+            hint(p, "Saved action files stay on this computer. The Live shortcut starts a conversation."),
         ]
         .spacing(space::S4)
         .into()

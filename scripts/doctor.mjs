@@ -10,7 +10,7 @@ import { basename, join, resolve } from "node:path";
 const root = resolve(import.meta.dir, "..");
 let failed = false;
 
-const sh = (cmd) => execSync(cmd, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cargoEnv }).trim();
+const sh = (cmd) => execSync(cmd, { windowsHide: true, cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cargoEnv }).trim();
 const read = (file) => (existsSync(file) ? readFileSync(file, "utf8") : "");
 const check = (name, fn, { required = true } = {}) => {
   try {
@@ -35,6 +35,14 @@ check("MSVC linker (Windows)", () => {
   const path = sh(`"${vswhere}" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`);
   if (!path) throw new Error("VS Build Tools found but the C++ workload is missing");
   return path;
+});
+check("CMake (builds Live's voice codec)", () => {
+  try {
+    return sh("cmake --version").split("\n")[0];
+  } catch {
+    const fix = { win32: "winget install Kitware.CMake", darwin: "brew install cmake" }[process.platform] ?? "apt install cmake";
+    throw new Error(`cmake isn't on PATH. fix: ${fix}, then open a new terminal`);
+  }
 });
 check("bun", () => sh("bun --version"));
 check("site deps", () => {

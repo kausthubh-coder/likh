@@ -13,6 +13,7 @@ mod dictionary;
 mod editing;
 mod history;
 mod hotkey;
+mod live;
 mod media;
 mod microphone;
 mod onboarding;
@@ -57,7 +58,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Drive the running app: status, start, stop, action-start, action-stop, cancel, paste-last, retry, copy-last, diagnostics or quit. Prints JSON.
+    /// Drive the running app: status, start, stop, live, live-stop, live-mute, cancel, paste-last, retry, copy-last, diagnostics or quit. Prints JSON.
     Ctl {
         #[arg(value_parser = ctl::COMMANDS)]
         command: String,
@@ -151,7 +152,7 @@ fn run(skip_onboarding: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // A test instance (`LIKH_HOME`) leaves the user's own folders and registry alone.
-    let own_home = std::env::var_os("LIKH_HOME").is_none();
+    let own_home = !settings::preview() && std::env::var_os("LIKH_HOME").is_none();
     let adopted = dirs::data_local_dir().filter(|_| own_home).map(|data| settings::adopt_murmur_folder(&data));
     // After the move, so the logs land in likh's folder, not murmur's.
     if let Some(folder) = settings::folder() {
@@ -188,9 +189,20 @@ fn run(skip_onboarding: bool) -> ExitCode {
     if let Err(error) = ctl::serve(dictation.clone(), status.clone(), ui, updates.clone()) {
         diagnostics::warn("ctl", format!("`likh ctl` won't work this time: {error}"));
     }
-    let first_run = onboarded_marker().filter(|marker| !skip_onboarding && !marker.exists());
-    match hotkey::spawn(dictation, triggers) {
+    let first_run = onboarded_marker().filter(|marker| !settings::preview() && !skip_onboarding && !marker.exists());
+    let live_key = triggers.action_key;
+    match hotkey::spawn(dictation.clone(), triggers) {
         Ok(()) => {
+            if settings::preview()
+                && let Some(key) = live_key
+            {
+                let hint = if hotkey::action_key_taken() {
+                    format!("{key} is busy. Use Live in the tray.")
+                } else {
+                    format!("Hold {shortcut} to type. Tap {key} for Live.")
+                };
+                pill.show(pill::Show::Note(hint));
+            }
             diagnostics::info("hotkey", format!("likh is running. Hold {shortcut} to talk; `likh ctl quit` stops it."))
         }
         Err(reason) => {
@@ -213,7 +225,7 @@ fn run(skip_onboarding: bool) -> ExitCode {
     }
 
     // The tray owns the main thread until "Quit likh".
-    match tray::run(status, settings, first_run, ui_requests, updates) {
+    match tray::run(dictation, status, settings, first_run, ui_requests, updates) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             diagnostics::error("app", error.to_string());

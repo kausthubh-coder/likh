@@ -28,6 +28,6 @@
   <true/>
   <!-- What macOS shows when it asks for the microphone. -->
   <key>NSMicrophoneUsageDescription</key>
-  <string>likh listens while you hold its key, and only then, to type what you say.</string>
+  <string>Likh listens during dictation and Live conversations. Tap the wave to mute Live or press Escape to end it.</string>
 </dict>
 </plist>

@@ -7,9 +7,8 @@
 //! Central Dispatch, where it becomes the panel's image. Idle, that thread
 //! sleeps on its channel and nothing is drawn.
 //!
-//! Unlike Windows, it takes no clicks yet, so it shows no buttons: hands-free
-//! stops with the shortcut or Esc, Retry is paste last, and the fixes are in
-//! likh's window.
+//! Dictation is pass-through. Live adds small, non-activating button panels
+//! only at the explicit control bounds.
 
 use super::{CANVAS, Command, Look};
 use dispatch2::DispatchQueue;
@@ -41,22 +40,23 @@ pub fn animations_on() -> bool {
 }
 
 /// Starts the pill's thread. Commands arrive on `commands`; it sleeps between them.
-pub fn spawn(commands: Receiver<Command>) -> Result<(), String> {
+pub fn spawn(commands: Receiver<Command>, inputs: Sender<Input>) -> Result<(), String> {
     std::thread::Builder::new()
         .name("likh-pill".into())
-        .spawn(move || run(&commands))
+        .spawn(move || run(&commands, &inputs))
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
-fn run(commands: &Receiver<Command>) {
+fn run(commands: &Receiver<Command>, inputs: &Sender<Input>) {
+    let mut live = false;
     let mut look = Look::default();
     let mut moving = false;
     let mut last = Instant::now();
     loop {
         // Still: sleep until the next command. Moving: a frame every 16 ms.
-        let first = if moving {
-            match commands.recv_timeout(FRAME) {
+        let first = if moving || live {
+            match commands.recv_timeout(if moving { FRAME } else { Duration::from_millis(33) }) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -70,10 +70,21 @@ fn run(commands: &Receiver<Command>) {
         if first.is_some() && !moving {
             last = Instant::now();
         }
+        if live {
+            read_buttons(inputs);
+        }
+        let mut changed = false;
         // Everything waiting goes in before one frame is drawn: the mic's levels
         // arrive about 33 times a second, and a frame each fell behind (CI's Mac, 2026-10-22).
         for command in first.into_iter().chain(commands.try_iter()) {
+            changed |= !matches!(command, Command::Paint(..));
             match command {
+                Command::Paint(plane, frames) => {
+                    if plane == Plane::Voice {
+                        live = !frames.is_empty();
+                    }
+                    paint(plane, frames, inputs);
+                }
                 Command::Show(show) => {
                     if look.is_hidden() && show != super::Show::Hidden {
                         look.hold_still(!animations_on());
@@ -83,6 +94,9 @@ fn run(commands: &Receiver<Command>) {
                 }
                 Command::Level(level) => look.level(level),
             }
+        }
+        if !changed && !moving {
+            continue;
         }
         // Real time, in steps the springs handle, however long the last frame
         // took: clamping it once made a 6 s error stay 24 s in a debug build.
@@ -201,4 +215,178 @@ fn present(png: &[u8]) {
 fn hide() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     with_panel(mtm, |panel, _| panel.orderOut(None));
+}
+// Artwork and native buttons occupy separate panels. The drawing layer is
+// pass-through even around a model or a card. AppKit does button tracking
+// and only those button panels accept mouse events.
+use super::live::{Anchor, Plane, Tap};
+use crate::dictation::Input;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSButton, NSButtonType};
+use std::sync::mpsc::Sender;
+
+thread_local! {
+    static VOICE:RefCell<Layer>=RefCell::new(Layer::default());
+    static ART:RefCell<Layer>=RefCell::new(Layer::default());
+    static POINTER:RefCell<Layer>=RefCell::new(Layer::default());
+}
+
+#[derive(Default)]
+struct Layer {
+    pictures: Vec<(Retained<NSPanel>, Retained<NSImageView>)>,
+    buttons: Vec<(Retained<NSPanel>, Retained<NSButton>, Tap)>,
+}
+
+struct Image {
+    anchor: Anchor,
+    size: [f32; 2],
+    bytes: Vec<u8>,
+    hits: Vec<super::live::Hit>,
+}
+
+fn paint(plane: Plane, frames: Vec<super::live::Frame>, inputs: &Sender<Input>) {
+    let images: Result<Vec<_>, String> = frames
+        .into_iter()
+        .map(|f| {
+            Ok(Image {
+                anchor: f.anchor,
+                size: f.size(),
+                bytes: f.pixels.encode_png().map_err(|e| e.to_string())?,
+                hits: f.hits,
+            })
+        })
+        .collect();
+    let Ok(images) = images else {
+        let _ = inputs.send(Input::Cancel);
+        return;
+    };
+    let send = inputs.clone();
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let slot = match plane {
+            Plane::Voice => &VOICE,
+            Plane::Art => &ART,
+            Plane::Pointer => &POINTER,
+        };
+        let painted = slot.with(|slot| slot.borrow_mut().paint(mtm, images));
+        if painted.is_none() {
+            let _ = send.send(Input::Cancel);
+        }
+    });
+}
+
+/// A button flips its state on mouse-up. Check only our controls, during
+/// Live, with at most one check waiting for the main thread.
+fn read_buttons(inputs: &Sender<Input>) {
+    static CHECK: AtomicBool = AtomicBool::new(false);
+    if CHECK.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let inputs = inputs.clone();
+    DispatchQueue::main().exec_async(move || {
+        for slot in [&VOICE, &ART] {
+            slot.with(|slot| {
+                for (_, button, tap) in &slot.borrow().buttons {
+                    if button.state() == 1 {
+                        button.setState(0);
+                        let _ = inputs.send(Input::LiveTap(*tap));
+                    }
+                }
+            });
+        }
+        CHECK.store(false, Ordering::Relaxed);
+    });
+}
+
+fn surface(mtm: MainThreadMarker, button: bool) -> Retained<NSPanel> {
+    let p = NSPanel::new(mtm);
+    p.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
+    p.setOpaque(false);
+    // WindowServer ignores fully transparent pixels for hit testing.
+    let bg =
+        if button { NSColor::colorWithSRGBRed_green_blue_alpha(0., 0., 0., 1. / 255.) } else { NSColor::clearColor() };
+    p.setBackgroundColor(Some(&bg));
+    p.setHasShadow(false);
+    p.setHidesOnDeactivate(false);
+    p.setFloatingPanel(true);
+    p.setLevel(NSStatusWindowLevel);
+    p.setIgnoresMouseEvents(!button);
+    p.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    p
+}
+
+impl Layer {
+    fn paint(&mut self, mtm: MainThreadMarker, images: Vec<Image>) -> Option<()> {
+        let mut next = 0;
+        for (panel, _) in self.pictures.drain(images.len().min(self.pictures.len())..) {
+            panel.orderOut(None);
+        }
+        if !images.is_empty() {
+            let screen = NSScreen::mainScreen(mtm)?;
+            let area = screen.visibleFrame();
+            let screens = NSScreen::screens(mtm);
+            let top = screens.firstObject()?.frame().size.height as f32;
+            let work = [
+                area.origin.x as f32,
+                top - (area.origin.y + area.size.height) as f32,
+                area.size.width as f32,
+                area.size.height as f32,
+            ];
+            for (index, image) in images.into_iter().enumerate() {
+                let picture = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&image.bytes))?;
+                let scale = if matches!(image.anchor, Anchor::At(..)) {
+                    1.
+                } else {
+                    1.0_f32.min(work[2] / image.size[0]).min(work[3] / image.size[1])
+                };
+                let [w, h] = image.size.map(|v| v * scale);
+                let [x, y] = image.anchor.locate(work, [w, h], scale);
+                let origin = NSPoint::new(x.into(), (top - y - h).into());
+                let size = NSSize::new(w.into(), h.into());
+                picture.setSize(size);
+                if index == self.pictures.len() {
+                    let panel = surface(mtm, false);
+                    let view = NSImageView::new(mtm);
+                    view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+                    panel.setContentView(Some(&view));
+                    self.pictures.push((panel, view));
+                }
+                let (panel, view) = &self.pictures[index];
+                panel.setFrame_display(NSRect::new(origin, size), false);
+                view.setImage(Some(&picture));
+                panel.orderFrontRegardless();
+                for hit in image.hits {
+                    let [dx, dy, bw, bh] = hit.bounds.map(|v| v * scale);
+                    if next == self.buttons.len() {
+                        let panel = surface(mtm, true);
+                        let button = NSButton::new(mtm);
+                        button.setButtonType(NSButtonType::PushOnPushOff);
+                        button.setBordered(false);
+                        button.setTransparent(true);
+                        panel.setContentView(Some(&button));
+                        self.buttons.push((panel, button, hit.tap));
+                    }
+                    let (panel, button, tap) = &mut self.buttons[next];
+                    if *tap != hit.tap {
+                        button.setState(0);
+                        *tap = hit.tap;
+                    }
+                    button.setTitle(&objc2_foundation::NSString::from_str(&hit.tap.label()));
+                    let origin = NSPoint::new((x + dx).into(), (top - y - dy - bh).into());
+                    panel.setFrame_display(NSRect::new(origin, NSSize::new(bw.into(), bh.into())), false);
+                    panel.orderFrontRegardless();
+                    next += 1;
+                }
+            }
+        }
+        for (panel, _, _) in self.buttons.drain(next..) {
+            panel.orderOut(None);
+        }
+        Some(())
+    }
 }

@@ -1,6 +1,6 @@
 # likh
 
-Native dictation for Windows (macOS in alpha). Hold Ctrl+Space, talk, let go, and the text pastes at the cursor, transcribed through the user's ChatGPT plan via Codex's sign-in. Users care most that it is instant, reliable, and costs nothing to leave running 24/7. Stack: Rust + iced 0.14 (software renderer, no web view) in `app/`, and a Next.js landing page in `site/`. Run with bun, deployed on Vercel.
+Native dictation and Live for Windows and macOS (macOS in alpha). Hold Ctrl+Space, talk, let go, and the text pastes at the cursor, transcribed through the user's ChatGPT plan via Codex's sign-in. Tap Ctrl+Shift+Space for Live: a voice conversation that manages coding sessions, uses the app in front and draws on the screen. Users care most that it is instant, reliable, and costs nothing to leave running 24/7. Stack: Rust + iced 0.14 (software renderer, no web view) in `app/`, Live's engines in `crates/`, and a Next.js landing page in `site/`. Run with bun, deployed on Vercel.
 
 ## Words we use
 
@@ -10,7 +10,8 @@ Native dictation for Windows (macOS in alpha). Hold Ctrl+Space, talk, let go, an
 - **pill**: the small solid capsule at the bottom of the screen during a dictation. It never takes focus.
 - **dictation**: one hold (or hands-free session) from key-down to paste.
 - **Codex sign-in**: `~/.codex/auth.json`, written by Codex. We only ever read it.
-- **command key**: Ctrl+Shift+Space, hold it and say a command. In code, settings, the folder and `likh actions`/`ctl action-*` a command is an **action**; everything the user reads says command.
+- **Live**: one voice call, from a tap on the Live shortcut (Ctrl+Shift+Space) to its end. The shortcut decides: the dictation shortcut only ever types, the Live shortcut only ever talks. In settings and `hotkey/` the Live shortcut is still `action_key`, the slot it took over.
+- **action**: a command file from before Live (`actions/`). No shortcut reaches one now; only `likh ctl action-start` does.
 - **transcriber** (or **engine**): whatever turns audio into text. The user picks one: ChatGPT through Codex's `/backend-api/transcribe` (the default), or Groq's Whisper with their own free key.
 
 ## Map
@@ -18,9 +19,16 @@ Native dictation for Windows (macOS in alpha). Hold Ctrl+Space, talk, let go, an
 | Where | What lives there |
 |---|---|
 | `app/src/<feature>/` | one feature: `mod.rs` with its logic and UI, `tests.rs` beside it |
-| `app/src/dictation/` | one dictation, key-down to paste: the decision table and the thread that runs it. Up to 30 minutes: past 3, the audio goes up in pieces while you talk (cut in a pause by `microphone`) and the text is joined |
-| `app/src/hotkey/` | the shortcut (Ctrl+Space by default), the action key (Ctrl+Shift+Space), paste last (Alt+Shift+Z by default; it waits for its keys to come up before pasting), a mouse button for each recording key (a low-level hook, installed only while one is picked), Caps Lock as the shortcut (Windows only: a low-level keyboard hook, installed only while it's picked) and Esc: system hotkeys on Windows (`windows.rs`, which also reads the window in front; `LIKH_WINDOW=<program>|<title>` fakes it), handy-keys event taps on macOS (every key, Esc, the app in front by bundle id; all need the Accessibility permission), picking a new one (`capture.rs`) |
-| `app/src/actions/` | the command key's commands (actions in code): hold the command key and say one. One TOML file per action in `LIKH_HOME/actions/` (format, starters and the README agents read in `starters/`), exact phrase matching (`matcher.rs`), ChatGPT picking one when nothing matched or a longer phrase stalled on a list name, with the user's dictionary since action presses skip cleanup (`router.rs`), the steps (`steps.rs`: paste, keys, open, wait, ask, run), approval of anything that runs a program (`trust.rs`), one at a time (`runner.rs`). `likh actions check` and `likh actions test "<phrase>"` work without the app. `LIKH_ASK=<text>` fakes `ask`, `LIKH_ROUTER=<file stem>` fakes the router |
+| `app/src/live/` | one Live call: `mod.rs` starts and ends it and keeps one tool call at a time (queue, approval on the pill, a choice card's answer, the lock screen ending it); `instant.rs` is what runs the moment it's said, without the model; `tools.rs` is the worker thread that owns the OS handles and routes each tool to `likh-sessions` or `likh-desktop`, and the rules the voice model is given |
+| `app/src/pill/live/` | what Live draws: the pill's states (`badge.rs`), marks, cards and charts (`board.rs`, `paint.rs`), the pointer that glides to each control Live uses (`pointer.rs`), 3D models (`model.rs`, `mesh.rs`). Typed objects only; nothing the model sends runs as code |
+| `crates/likh-voice/` | the call itself: `codex app-server` over stdio on the user's sign-in, WebRTC (str0m, Opus), the mic and speaker (cpal). `LIKH_LIVE_AUDIO=<wav>` stands in for both devices; `LIKH_CODEX=<path>` picks the Codex binary |
+| `crates/likh-echo/` | takes the speaker's reply out of the mic so a call through speakers stays two-way. std only; its README has the design, the numbers and what real devices haven't proven |
+| `crates/likh-sessions/`, `crates/likh-t3/` | Live's tools for T3 Code, standalone Codex and Claude Code sessions, each write gated by an approval for that exact call; `likh-t3` is the signed-in connection to the local T3 server (MCP over HTTP, the token in the OS credential store) |
+| `crates/likh-desktop/` | Live's tools for apps: read the window in front, or a named app behind it, through UI Automation or Accessibility, act on named controls, several steps in one call (`run.rs`), fall back to synthetic input only inside that window. Policy in `policy.rs`, each OS in `os/` |
+| `crates/likh-cli/` | finds the `t3`, `codex` and `claude` programs when a GUI launch has a short PATH |
+| `app/src/dictation/` | one dictation, key-down to paste: the decision table and the thread that runs it. It also owns the Live call (`Input::Live`), so the two can't hold the mic at once. Up to 30 minutes: past 3, the audio goes up in pieces while you talk (cut in a pause by `microphone`) and the text is joined |
+| `app/src/hotkey/` | the shortcut (Ctrl+Space by default), the Live shortcut (Ctrl+Shift+Space; `action_key` in code), paste last (Alt+Shift+Z by default; it waits for its keys to come up before pasting), a mouse button for each recording key (a low-level hook, installed only while one is picked), Caps Lock as the shortcut (Windows only: a low-level keyboard hook, installed only while it's picked) and Esc: system hotkeys on Windows (`windows.rs`, which also reads the window in front; `LIKH_WINDOW=<program>|<title>` fakes it), handy-keys event taps on macOS (every key, Esc, the app in front by bundle id; all need the Accessibility permission), picking a new one (`capture.rs`) |
+| `app/src/actions/` | the commands from before Live (actions in code), reached only by `likh ctl action-start` now. One TOML file per action in `LIKH_HOME/actions/` (format, starters and the README agents read in `starters/`), exact phrase matching (`matcher.rs`), ChatGPT picking one when nothing matched or a longer phrase stalled on a list name, with the user's dictionary since action presses skip cleanup (`router.rs`), the steps (`steps.rs`: paste, keys, open, wait, ask, run), approval of anything that runs a program (`trust.rs`), one at a time (`runner.rs`). `likh actions check` and `likh actions test "<phrase>"` work without the app. `LIKH_ASK=<text>` fakes `ask`, `LIKH_ROUTER=<file stem>` fakes the router |
 | `app/src/settings/` | what the user chose (shortcut, paste last, mouse button, action key and its mouse button, mode, silence stop, microphone, engine, language, sounds, pause media, commands, dictionary, history, start with Windows), one JSON file. `LIKH_HOME` moves the whole folder |
 | `app/src/history/` | past dictations, one JSON line each, on this computer only. The newest is what paste last pastes after a restart. The History tab sums them up: words, words a minute, days in a row, time saved over typing |
 | `app/src/commands/` | spoken commands in four groups: lines ("new line", "new bullet"), keys ("press enter", "press tab"), scratch ("scratch that"), punctuation by name (off by default) |
@@ -60,13 +68,15 @@ Each feature lives in one folder with its UI, logic and tests. Adding a feature 
 - Every task in a new worktree starts with the `worktree-likh` skill. Ship only with `ship-likh`, when I say so.
 - Install / fresh worktree: `bun run setup` (site deps, `cargo fetch`, this checkout's own `LIKH_HOME` and site port). Safe to rerun
 - Doctor: `bun run doctor`. Run it first when anything looks off.
-- Run the app: `bun run dev` (onboarding opens the first time). Agents: `bun run likh run --skip-onboarding`, then `bun run likh ctl status|start|stop|action-start|action-stop|cancel|paste-last|retry|copy-last|diagnostics|quit`. Both use this checkout's `LIKH_HOME` from `.env.local`: its own settings, history and `likh ctl` pipe, never my installed likh's
+- Run the app: `bun run dev` (onboarding opens the first time). Agents: `bun run likh run --skip-onboarding`, then `bun run likh ctl status|start|stop|live|live-stop|live-mute|action-start|action-stop|cancel|paste-last|retry|copy-last|diagnostics|quit`. Both use this checkout's `LIKH_HOME` from `.env.local`: its own settings, history and `likh ctl` pipe, never my installed likh's
 - One dictation end to end, with fakes: `scripts/tts-wav.ps1` makes the audio, `scripts/e2e-dictate.ps1` checks what got pasted. On Linux and macOS: `scripts/e2e-dictate.sh <likh> <wav> "<text>"` (CI runs it on macOS). Prefer `LIKH_PASTE=<file>` with `-PasteFile <file>`: the paste goes to a log, so I can keep working while you test. Without it, the script clicks into a throwaway box and moves my cursor
 - Groq for real: `GROQ_API_KEY=... LIKH_TEST_WAV=<absolute path> LIKH_TEST_TEXT=... cargo test -p likh groq_live -- --ignored --nocapture`. The key stays in the environment, never in a file
 - Idle cost of a running build: `scripts/measure-idle.ps1 -ProcessId <pid>`
 - What a build costs idle, recording and after: `scripts/benchmark.ps1 [-Label <text>]` on a release build. It runs its own likh and keeps every run in `.agents/qa/bench/results.jsonl`
 - Silence stop scored on recordings (quiet mic, fans, music, typing): `scripts/silence-eval.ps1`, report in `.agents/qa/silence/report.md`. Run it when you touch `silence/` or the recorder
 - Site: `bun run dev:site` (this checkout's `PORT` from the root `.env.local`)
+- Live against a disposable T3 server (macOS, Linux): `sh scripts/verify-live-t3.sh`. The whole app against an offline call: `python scripts/e2e-live.py <likh> <peer>` (`verify-likh`, Live, has both)
+- A side-by-side copy to try next to the installed likh: `cargo build -p likh --release --features live-preview` (its own folder and pipe, Ctrl+Alt+D and Ctrl+Alt+L)
 - Test one module: `cargo test -p likh codex_auth`
 - Lint the Rust you changed: `cargo clippy -p likh --all-targets -- -D warnings`
 - Full check (CI runs this; run it only when asked): `bun run check`
@@ -121,7 +131,9 @@ Needs my Windows machine:
 | Rule | Enforced by |
 |---|---|
 | No `unwrap()`, `todo!()`, `dbg!()`, `unsafe` | workspace lints in `Cargo.toml` |
-| `unsafe` only for Win32 in `pill/windows.rs` and `hotkey/windows.rs`, each with a `SAFETY:` comment | the lint above; those two files opt out at the top, nothing else may |
+| `unsafe` only at the OS boundary, each with a `SAFETY:` comment: `pill/windows.rs` and `hotkey/windows.rs` in the app, `os/windows/{win32,uia,fixture}.rs` and `os/macos/ffi.rs` in `likh-desktop` | the lint above; those files opt out at the top, nothing else may |
+| A Live step runs by itself only when it's easy to undo; a link to a site I named runs too, and a message to one person I named goes after a 5 s countdown I can cancel. Everything else needs a tap on Allow for that exact step | `live/tests.rs`, `likh-sessions/tests/sessions.rs`, `likh-desktop/src/tests.rs` |
+| Nothing of Live runs while idle or after a call ends (no thread, mic, child process) | `likh-voice/tests/session.rs`, `scripts/e2e-live.py` |
 | The pill and the shortcut cost nothing while idle (no timers, no polling) | `pill` and `onboarding` tests assert frames stop; `scripts/measure-idle.ps1` before and after |
 | Formatting | `cargo fmt --check` in `bun run check` |
 | Token values never appear in output | tests in `codex_auth/tests.rs` |
@@ -136,6 +148,7 @@ When I correct you for the same thing twice, add the rule here and make somethin
 
 - Never write to, copy out of, or print `~/.codex/auth.json` or any token. Tests build their own fake `auth.json` in a temp dir.
 - Never save a Groq key from a test or a run of yours: it would land in my credential store. Tests take the paths that don't save (a refused or rejected key).
+- Live tests use a synthetic WAV, a private canvas, a fixture window and a disposable T3 server: never my mic, speaker, desktop or threads. A signed-in voice test spends my ChatGPT allowance: run one only when I ask.
 - Never approve an action's script for me, and never write to `LIKH_HOME/approved/` by hand: approval is the person's own check on what runs. Test actions run in this checkout's `LIKH_HOME` with `LIKH_PASTE`, so a `keys` or `open` step is logged, not done.
 - Don't switch on a mouse button in a running likh unless I ask: the hook blocks that button's normal click system-wide.
 - Never touch my nightly Studi profile or other apps' data.

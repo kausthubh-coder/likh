@@ -10,7 +10,7 @@
 
 ## Develop
 
-You need Rust (via rustup), on Windows the Visual Studio Build Tools with the C++ workload, and [bun](https://bun.sh).
+You need Rust (via rustup), on Windows the Visual Studio Build Tools with the C++ workload, [CMake](https://cmake.org/download/) (it builds the voice codec for Live), and [bun](https://bun.sh).
 
 ```sh
 bun run setup     # site deps, cargo fetch

@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn menu_ids_map_to_what_they_say() {
+    assert_eq!(pick_for_menu("live"), Some(Pick::Live));
     assert_eq!(pick_for_menu("open"), Some(Pick::Open));
     assert_eq!(pick_for_menu("setup"), Some(Pick::Setup));
     assert_eq!(pick_for_menu("quit"), Some(Pick::Quit));
@@ -44,6 +45,7 @@ fn the_update_line_says_where_updating_stands_and_only_works_when_it_can() {
 fn app(marker: Option<PathBuf>) -> App {
     let (_, inbox) = iced::futures::channel::mpsc::unbounded();
     App {
+        inputs: std::sync::mpsc::channel().0,
         dictation: Arc::new(Mutex::new(Status {
             phase: crate::dictation::Phase::Idle,
             transcriber: "echo",

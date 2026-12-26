@@ -60,7 +60,7 @@ gh api repos/kausthubh-coder/likh/commits/<head sha>/check-runs --jq '.check_run
 
 Repeat the check-runs call about once a minute, bounded to 20 minutes, until every run is `completed`.
 
-CI is `app (windows-latest)`, `app (macos-latest)`, `site`, and the Vercel preview. A red check caused by this change: fix it on the branch, rerun `bun run check`, push, and watch again. When all pass, my "ship" is the review; merge the way #1 to #5 went in, with a merge commit:
+CI is `app (windows-latest)`, `app (macos-latest)`, `mac-app` and `windows-app` (the DMG and the installer as downloads on the run), `site`, and the Vercel preview. A red check caused by this change: fix it on the branch, rerun `bun run check`, push, and watch again. When all pass, my "ship" is the review; merge the way #1 to #5 went in, with a merge commit:
 
 ```sh
 gh pr merge <number> --merge

@@ -82,7 +82,9 @@ pub enum Tab {
     Shortcuts,
     Dictation,
     Transcription,
-    Commands,
+    Live,
+    /// Legacy actions opened by a review link, absent from navigation.
+    Review,
     Dictionary,
     History,
     App,
@@ -97,21 +99,12 @@ pub enum CleanupMode {
     ByApp,
 }
 
-/// The Commands tab's two halves: phrases that work inside any dictation, and
-/// the commands you start with the command key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CommandsView {
-    #[default]
-    WhileDictating,
-    CommandKey,
-}
-
 impl Tab {
     const ALL: [Tab; 8] = [
         Tab::Shortcuts,
         Tab::Dictation,
         Tab::Transcription,
-        Tab::Commands,
+        Tab::Live,
         Tab::Dictionary,
         Tab::History,
         Tab::App,
@@ -123,7 +116,8 @@ impl Tab {
             Tab::Shortcuts => "Shortcuts",
             Tab::Dictation => "Dictation",
             Tab::Transcription => "Transcription",
-            Tab::Commands => "Commands",
+            Tab::Live => "Live",
+            Tab::Review => "Saved actions",
             Tab::Dictionary => "Dictionary",
             Tab::History => "History",
             Tab::App => "App",
@@ -136,7 +130,7 @@ impl Tab {
             Tab::Shortcuts => Shape::Keys,
             Tab::Dictation => Shape::Mic,
             Tab::Transcription => Shape::Wave,
-            Tab::Commands => Shape::Spark,
+            Tab::Live | Tab::Review => Shape::Spark,
             Tab::Dictionary => Shape::Book,
             Tab::History => Shape::Clock,
             Tab::App => Shape::Gear,
@@ -212,10 +206,13 @@ pub enum Message {
     Open(&'static str),
     Close,
     Drag,
-    /// The Commands tab's command-key half (`actions.rs`).
+    /// Manage existing action files when opening a review.
     Action(actions::Message),
-    /// Which half of the Commands tab shows.
-    CommandsView(CommandsView),
+    LiveDesktop(bool),
+    LiveSessions(bool),
+    T3Connect(bool),
+    T3Result(Result<likh_sessions::connection::Link, String>),
+    LiveVisuals(bool),
 }
 
 /// The two shortcuts the Dictation tab can pick keys for.
@@ -264,11 +261,12 @@ pub struct Panel {
     default_mic: Option<Mic>,
     /// The Test meter is listening. The mic opens only then, never just because the tab is open.
     testing: bool,
+    linking_t3: bool,
+    t3: likh_sessions::connection::Link,
     /// The meter's levels, newest last.
     mic_levels: [f32; MIC_BARS],
     /// The command key's commands: the folder as last read, and which view of it is open.
     actions: actions::State,
-    commands_view: CommandsView,
     /// The trace summed up; None while it's being read.
     report: Option<Report>,
     /// Reads likh's own process. Held only while Diagnostics is open.
@@ -349,6 +347,10 @@ pub fn window_settings() -> window::Settings {
     }
 }
 
+fn t3_account() -> Option<likh_sessions::connection::Account> {
+    crate::settings::folder().map(|p| likh_sessions::connection::Account::new(&p))
+}
+
 impl Panel {
     pub fn new(
         window: window::Id,
@@ -386,9 +388,10 @@ impl Panel {
             default_mic,
             files,
             testing: false,
+            linking_t3: false,
+            t3: t3_account().map_or(likh_sessions::connection::Link::Off, |a| a.state()),
             mic_levels: [0.0; MIC_BARS],
             actions: actions::State::default(),
-            commands_view: CommandsView::default(),
             report: None,
             sampler: None,
             usage: None,
@@ -451,6 +454,12 @@ impl Panel {
                 if tab == Tab::Dictation {
                     self.find_mics();
                 }
+                if tab == Tab::Live
+                    && !self.linking_t3
+                    && let Some(a) = t3_account()
+                {
+                    self.t3 = a.state();
+                }
                 self.tab = tab;
                 self.notice = None;
                 self.saved = false;
@@ -470,7 +479,7 @@ impl Panel {
                         Task::none()
                     }
                     // Read the folder again: an agent may have changed it since.
-                    Tab::Commands => {
+                    Tab::Review => {
                         self.load_actions();
                         Task::none()
                     }
@@ -480,7 +489,7 @@ impl Panel {
                         self.sampler = Some(sampler);
                         self.diagnose()
                     }
-                    Tab::Shortcuts | Tab::Dictation | Tab::App => Task::none(),
+                    Tab::Shortcuts | Tab::Dictation | Tab::Live | Tab::App => Task::none(),
                 };
                 // Each tab starts at its top.
                 return Task::batch([read, operation::snap_to(BODY, scrollable::RelativeOffset::START)]);
@@ -755,12 +764,50 @@ impl Panel {
             Message::Close => return window::close(self.window),
             Message::Drag => return window::drag(self.window),
             Message::Action(message) => return self.update_actions(message),
-            Message::CommandsView(view) => {
-                self.stop_capturing();
-                self.commands_view = view;
-                self.actions.view = actions::View::List;
+            Message::T3Connect(connect) => {
+                if self.linking_t3 {
+                    return Task::none();
+                }
+                if !crate::live::idle() {
+                    self.notice = Some(("End Live before changing the T3 connection.".into(), Tone::Warning));
+                    return Task::none();
+                }
+                let Some(account) = t3_account() else {
+                    self.notice = Some(("Likh needs a local settings folder.".into(), Tone::Danger));
+                    return Task::none();
+                };
+                self.linking_t3 = true;
                 self.notice = None;
+                return Task::perform(
+                    crate::shared::off_thread(move || {
+                        if connect {
+                            account.sign_in(|url| {
+                                crate::shared::open_url(url);
+                                Ok(())
+                            })
+                        } else {
+                            account.disconnect()
+                        }
+                    }),
+                    |v| Message::T3Result(v.unwrap_or_else(|| Err("Couldn't finish connecting to T3.".into()))),
+                );
             }
+            Message::T3Result(result) => {
+                use likh_sessions::connection::Link;
+                self.linking_t3 = false;
+                self.t3 = t3_account().map_or(Link::Off, |a| a.state());
+                self.notice = Some(match result {
+                    Ok(Link::ReadOnly) => ("Connected to T3 with read-only access.".into(), Tone::Success),
+                    Ok(Link::Operate) => {
+                        ("Connected. Turn on Thread groups in T3 Labs to manage groups.".into(), Tone::Success)
+                    }
+                    Ok(_) => ("Disconnected from T3.".into(), Tone::Success),
+                    Err(why) => (why, Tone::Warning),
+                });
+            }
+            Message::LiveDesktop(on) => self.change(|s| s.live_desktop = on),
+            Message::LiveSessions(on) => self.change(|s| s.live_sessions = on),
+            Message::LiveVisuals(on) => self.change(|s| s.live_visuals = on),
         }
         Task::none()
     }
@@ -916,7 +963,8 @@ impl Panel {
             Tab::Shortcuts => self.shortcuts_tab(&p),
             Tab::Dictation => self.dictation_tab(&p),
             Tab::Transcription => self.transcription(&p),
-            Tab::Commands => self.commands_tab(&p),
+            Tab::Live => self.live_tab(&p),
+            Tab::Review => self.actions_tab(&p),
             Tab::Dictionary => self.dictionary(&p),
             Tab::History => self.history_list(&p),
             Tab::App => self.app(&p),
@@ -1154,7 +1202,7 @@ impl Panel {
         dictate
             .push(Line::plain(named(p, "Mouse button", None), segmented(&mouse_options, chosen.mouse, Message::Mouse)));
 
-        let mut others = self.command_key_lines(p);
+        let mut others = self.live_key_lines(p);
         others.push(self.paste_last_line(p));
         column![group(p, dictate), column![label(p, "Other shortcuts"), group(p, others)].spacing(space::S2)]
             .spacing(space::S4)
@@ -1193,8 +1241,10 @@ impl Panel {
             );
         }
         column![
-            column![group(p, how), hint(p, "The same for every key and mouse button.")].spacing(space::S2),
+            column![group(p, how), hint(p, "Applies to the dictation shortcut and its mouse button.")]
+                .spacing(space::S2),
             group(p, talk),
+            self.commands(p),
         ]
         .spacing(space::S4)
         .into()
@@ -1412,25 +1462,58 @@ impl Panel {
         }
     }
 
-    /// Both kinds of command, one pick above them. Review and New take the whole tab.
-    fn commands_tab(&self, p: &Palette) -> Element<'_, Message> {
-        if self.commands_view == CommandsView::CommandKey && self.actions.view != actions::View::List {
-            return self.actions_tab(p);
+    fn live_tab(&self, p: &Palette) -> Element<'_, Message> {
+        use likh_sessions::connection::Link;
+        let s = self.chosen();
+        let mut access = vec![
+            Line::plain(
+                named(p, "Apps and browser", Some("Read controls and act in the foreground app.")),
+                switch(s.live_desktop),
+            )
+            .press(Message::LiveDesktop(!s.live_desktop)),
+            Line::plain(
+                named(p, "Coding sessions", Some("Work with T3, Codex and Claude Code.")),
+                switch(s.live_sessions),
+            )
+            .press(Message::LiveSessions(!s.live_sessions)),
+            Line::plain(
+                named(p, "Draw on screen", Some("Show labels, choices and 3D models.")),
+                switch(s.live_visuals),
+            )
+            .press(Message::LiveVisuals(!s.live_visuals)),
+        ];
+        if s.live_sessions {
+            let (explain, button, connect) = match self.t3 {
+                Link::Automatic => {
+                    ("Connect for native threads and groups. Local commands are available.", "Connect", true)
+                }
+                Link::Off => ("Allow Live to read or manage your threads.", "Connect", true),
+                Link::ReadOnly => ("Read only. Disconnect to change access.", "Disconnect", false),
+                Link::Operate => ("Connected locally. Review changes on the pill.", "Disconnect", false),
+                Link::Expired => ("Your sign-in expired.", "Reconnect", true),
+            };
+            let row = if self.linking_t3 {
+                Line::plain(named(p, "T3 Code", Some("Finish connecting in your browser.")), Space::new().into())
+            } else {
+                Line::plain(
+                    named(p, "T3 Code", Some(explain)),
+                    small_button(p, button, Message::T3Connect(connect), false),
+                )
+            };
+            access.push(row);
         }
-        let options =
-            [(CommandsView::WhileDictating, "While dictating"), (CommandsView::CommandKey, "With the command key")];
-        let pick = segmented(&options, self.commands_view, Message::CommandsView);
-        let body = match self.commands_view {
-            CommandsView::WhileDictating => self.commands(p),
-            CommandsView::CommandKey => self.actions_tab(p),
-        };
-        column![pick, body].spacing(space::S4).into()
+        column![
+            group(p,self.live_key_lines(p)),
+            hint(p,"Tap the wave to mute. Press Esc to stop and clear the screen."),
+            column![label(p,"For the next conversation"),group(p,access)].spacing(space::S2),
+            hint(p,"Live sends voice and the context it requests to Codex using your existing sign-in. It uses your plan. You can review actions on the pill."),
+        ].spacing(space::S4).into()
     }
 
     fn commands(&self, p: &Palette) -> Element<'_, Message> {
         let chosen = self.chosen();
         let master = Line::plain(
-            named(p, "Spoken commands", Some("Phrases that do something instead of being typed.")),
+            named(p, "Dictation phrases", Some("Use phrases like “new paragraph” to format text.")),
             switch(chosen.commands),
         )
         .press(Message::Commands(!chosen.commands));
@@ -1662,6 +1745,23 @@ impl Panel {
             }
             (n, _) => format!("{n} since likh started."),
         };
+        if crate::settings::preview() {
+            return column![
+                group(
+                    p,
+                    vec![
+                        Line::plain(
+                            named(p, "Likh Live preview", Some("This copy keeps its own settings and history.")),
+                            Space::new().into()
+                        ),
+                        Line::plain(named_owned(p, "This session", session), Space::new().into()),
+                    ]
+                ),
+                hint(p, "The preview starts when you open it. It leaves the installed app and its shortcuts alone."),
+            ]
+            .spacing(space::S4)
+            .into();
+        }
         // The links are words in one line under the panel: three rows of their own made the tab scroll.
         let links = column![
             row![

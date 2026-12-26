@@ -91,7 +91,9 @@ Spring conversion (mass 1): `stiffness = (2π / duration)²`, `damping = 4π(1 �
 - **One liquid surface.** The pill grows out of its resting sliver, morphs into thinking, and expands into an error message. Errors are never a separate toast while the pill is visible.
 - **Level bars:** 7 bars, attack 40ms, release 140ms, driven by mic RMS on a -55 to -10 dBFS scale. The middle bar shows the newest level and outer bars older ones, each a little shorter, so loud speech still reads as a shape. Frames are requested only while listening; idle draws zero frames.
 - **Thinking:** bars settle into a slow travelling wave (1.2s loop). No spinner.
-- **Reduced motion:** morphs become 150ms crossfades, the travelling wave becomes a gentle opacity pulse, level bars stay (they carry meaning).
+- **Live's countdown:** the approval card with "Going in 5" in place of the question. Cancel is the peach button, since that's the one to reach for; Now is the quiet one. The number changes once a second and nothing else moves.
+- **Live's pointer:** a peach arrow with a paper outline glides on `spring.default` to the control Live is using, then one ring opens over 250ms. It rests 1.2s without drawing, then leaves with `exit`. A refused step gets no ring.
+- **Reduced motion:** Live's pointer fades in on the control instead of gliding and has no ring, morphs become 150ms crossfades, the travelling wave becomes a gentle opacity pulse, level bars stay (they carry meaning).
 
 ## Pill states
 

@@ -65,6 +65,28 @@ jobs:
           name: likh-macos
           path: target/macos/likh-macos.dmg
 
+  # The Windows installer, as a download on every run, to try a change on
+  # another PC. Nobody's installed likh sees it: only a v* tag publishes
+  # (release.yml). It isn't signed, so SmartScreen asks the first time.
+  windows-app:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+      - uses: oven-sh/setup-bun@v2
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build the installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: likh-windows
+          path: target/installer/likh-setup-windows-x64.exe
+
   site:
     runs-on: ubuntu-latest
     defaults:

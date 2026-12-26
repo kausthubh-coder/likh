@@ -460,7 +460,7 @@ fn run(dictation: Sender<Input>, triggers: Triggers) {
         match msg.message {
             WM_HOTKEY if matches!(hotkey, SHORTCUT | ACTION) && held.is_none() => {
                 held = Some(hotkey);
-                let _ = dictation.send(if hotkey == ACTION { Input::ActionHold } else { Input::Hold });
+                let _ = dictation.send(if hotkey == ACTION { Input::Live } else { Input::Hold });
                 // SAFETY: a thread timer (no window); WM_TIMER comes back to this loop.
                 timer = unsafe { SetTimer(None, 0, POLL_MS, None) };
             }
@@ -480,15 +480,17 @@ fn run(dictation: Sender<Input>, triggers: Triggers) {
                 }
             }
             WM_TIMER if held.is_some_and(|id| bound.get(id).is_none_or(|keys| !still_held(keys))) => {
-                held = None;
+                let dictate = held.take() == Some(SHORTCUT);
                 // SAFETY: the thread timer we started above.
                 let _ = unsafe { KillTimer(None, timer) };
-                let _ = dictation.send(Input::Release(Instant::now()));
+                if dictate {
+                    let _ = dictation.send(Input::Release(Instant::now()));
+                }
             }
             HOOK_DOWN if held.is_none() => {
-                let _ = dictation.send(if msg.wParam.0 == ACT { Input::ActionHold } else { Input::Hold });
+                let _ = dictation.send(if msg.wParam.0 == ACT { Input::Live } else { Input::Hold });
             }
-            HOOK_UP if held.is_none() => {
+            HOOK_UP if held.is_none() && msg.wParam.0 != ACT => {
                 let _ = dictation.send(Input::Release(Instant::now()));
             }
             SET_MOUSE => {

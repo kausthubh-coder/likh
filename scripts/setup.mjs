@@ -17,7 +17,7 @@ const root = resolve(import.meta.dir, "..");
 const run = (cmd, cwd = root) => {
   console.log(`> ${cmd}`);
   // cargoEnv finds cargo even in a shell opened before rustup was installed.
-  execSync(cmd, { cwd, stdio: "inherit", env: cargoEnv });
+  execSync(cmd, { windowsHide: true, cwd, stdio: "inherit", env: cargoEnv });
 };
 const read = (file) => (existsSync(file) ? readFileSync(file, "utf8") : "");
 /** Sets KEY=value in an env file, keeping its other lines. */
@@ -26,7 +26,7 @@ const setEnv = (file, key, value) => {
   writeFileSync(file, `${[...lines, `${key}=${value}`].join("\n")}\n`);
 };
 // Every worktree of this repo, the main checkout included.
-const checkouts = execSync("git worktree list --porcelain", { cwd: root, encoding: "utf8" })
+const checkouts = execSync("git worktree list --porcelain", { windowsHide: true, cwd: root, encoding: "utf8" })
   .split("\n")
   .filter((line) => line.startsWith("worktree "))
   .map((line) => resolve(line.slice("worktree ".length)));
@@ -89,7 +89,7 @@ if (!port || claimed.has(port)) {
 }
 
 console.log("");
-const doctor = spawnSync("bun", ["scripts/doctor.mjs"], { cwd: root, stdio: "inherit", env: cargoEnv });
+const doctor = spawnSync("bun", ["scripts/doctor.mjs"], { windowsHide: true, cwd: root, stdio: "inherit", env: cargoEnv });
 const user = process.env.USERNAME ?? process.env.USER ?? "";
 console.log(
   `\n${doctor.status === 0 ? "ready" : "NOT READY"}: ${basename(root)} · site port ${port} · LIKH_HOME .agents/qa/home-${id} (pipe likh-${user}-home-${id})`,

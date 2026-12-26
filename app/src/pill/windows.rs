@@ -32,9 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     HTCLIENT, HTTRANSPARENT, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostThreadMessageW,
     RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
@@ -161,6 +161,8 @@ impl Overlay {
     }
 
     fn run(mut self, commands: Receiver<Command>) {
+        Layer::register();
+        let (mut voice, mut art, mut pointer) = (Layer::default(), Layer::default(), Layer::default());
         let mut look = Look::default();
         let mut last = Instant::now();
         let mut ticking = false;
@@ -169,7 +171,9 @@ impl Overlay {
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
             match msg.message {
                 WM_APP => {
+                    let mut changed = false;
                     for command in commands.try_iter() {
+                        changed |= !matches!(command, Command::Paint(..));
                         match command {
                             Command::Show(show) => {
                                 if look.is_hidden() && show != super::Show::Hidden {
@@ -180,11 +184,31 @@ impl Overlay {
                                 look.set(show);
                             }
                             Command::Level(level) => look.level(level),
+                            Command::Paint(plane, frames) => {
+                                let layer = match plane {
+                                    Plane::Voice => &mut voice,
+                                    Plane::Art => &mut art,
+                                    Plane::Pointer => &mut pointer,
+                                };
+                                if let Err(e) = layer.paint(frames) {
+                                    *layer = Layer::default();
+                                    crate::diagnostics::warn("live", format!("Overlay failed: {e}"));
+                                    DICTATION.with(|s| {
+                                        if let Some(tx) = s.borrow().as_ref() {
+                                            let _ = tx.send(Input::Cancel);
+                                        }
+                                    });
+                                }
+                            }
                         }
                     }
                     // A problem's button was pressed: its fix is open, so the message has done its job.
                     if DISMISSED.with(|dismissed| dismissed.replace(false)) {
                         look.set(super::Show::Hidden);
+                        changed = true;
+                    }
+                    if !changed {
+                        continue;
                     }
                     if !ticking {
                         last = Instant::now();
@@ -393,5 +417,221 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         }
         // SAFETY: default handling for a message Windows sent to our own window.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+// The artwork is always WS_EX_TRANSPARENT. Each real control owns a separate,
+// almost transparent rectangle. A transparent hole within a model, or any
+// non-button area of a card, still belongs to the application below it.
+use super::live::{Anchor, Frame, Plane, Tap};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_TOPMOST};
+
+thread_local! {
+    static LIVE_TAPS: RefCell<Vec<(HWND,Tap)>>=const{RefCell::new(Vec::new())};
+    static PRESSED: Cell<Option<(HWND,Tap)>>=const{Cell::new(None)};
+}
+
+extern "system" fn live_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let hit = || LIVE_TAPS.with(|all| all.borrow().iter().find(|(window, _)| *window == hwnd).copied());
+    match message {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(if hit().is_some() { HTCLIENT as isize } else { HTTRANSPARENT as isize }),
+        WM_SETCURSOR => {
+            // SAFETY: a shared system cursor, never destroyed by this app.
+            unsafe {
+                if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(hand));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
+            PRESSED.with(|p| p.set(hit()));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(pressed) = PRESSED.with(Cell::take)
+                && Some(pressed) == hit()
+            {
+                DICTATION.with(|slot| {
+                    if let Some(tx) = slot.borrow().as_ref() {
+                        let _ = tx.send(Input::LiveTap(pressed.1));
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        // SAFETY: all unhandled messages are forwarded unchanged.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+struct Surface(Overlay);
+impl Drop for Surface {
+    fn drop(&mut self) {
+        let hwnd = self.0.hwnd;
+        LIVE_TAPS.with(|all| all.borrow_mut().retain(|(window, _)| *window != hwnd));
+        PRESSED.with(|slot| {
+            if slot.get().is_some_and(|(w, _)| w == hwnd) {
+                slot.set(None)
+            }
+        });
+        // SAFETY: this thread created and owns this window. No borrowed DC survives present().
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+impl Surface {
+    fn new(interactive: bool) -> Result<Self, String> {
+        // SAFETY: both names are static UTF-16. The class, its window proc and the
+        // instance outlive these owned windows. No user or foreign pointers.
+        unsafe {
+            let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let mut style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            if !interactive {
+                style |= WS_EX_TRANSPARENT;
+            }
+            let hwnd = CreateWindowExW(
+                style,
+                w!("likh-live"),
+                w!("likh Live"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(Self(Overlay { hwnd, origin: POINT::default(), scale: 1. }))
+        }
+    }
+    fn display(&mut self, pt: POINT, pixels: &tiny_skia::Pixmap) {
+        self.0.origin = pt;
+        self.0.present(pixels);
+        // SAFETY: only the owned layered window is positioned. Never activate it.
+        unsafe {
+            let _ = SetWindowPos(
+                self.0.hwnd,
+                Some(HWND_TOPMOST),
+                pt.x,
+                pt.y,
+                pixels.width() as i32,
+                pixels.height() as i32,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(self.0.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Layer {
+    pictures: Vec<Surface>,
+    buttons: Vec<Surface>,
+    work: Option<([f32; 4], f32)>,
+}
+impl Layer {
+    fn register() {
+        // SAFETY: the module handle and window class name live until the process exits.
+        unsafe {
+            let Ok(instance) = GetModuleHandleW(None) else { return };
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(live_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("likh-live"),
+                ..Default::default()
+            };
+            RegisterClassExW(&class);
+        }
+    }
+
+    fn work_area() -> ([f32; 4], f32) {
+        // SAFETY: Win32 fills only these correctly sized locals; the nearest monitor always has a fallback.
+        unsafe {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            let (mut x, mut y) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+            let r = info.rcWork;
+            (
+                [r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32],
+                (x as f32 / 96.).clamp(1., 3.),
+            )
+        }
+    }
+
+    fn paint(&mut self, frames: Vec<Frame>) -> Result<(), String> {
+        if frames.is_empty() {
+            *self = Self::default();
+            return Ok(());
+        }
+        let (work, dpi) = *self.work.get_or_insert_with(Self::work_area);
+        let mut next = 0;
+        self.pictures.truncate(frames.len());
+        for (index, frame) in frames.into_iter().enumerate() {
+            let logical = frame.size();
+            let scale = if matches!(frame.anchor, Anchor::At(..)) {
+                1.
+            } else {
+                dpi.min(work[2] / logical[0]).min(work[3] / logical[1]).max(0.25)
+            };
+            let [width, height] = logical.map(|v| (v * scale).round().max(1.));
+            let [x, y] = frame.anchor.locate(work, [width, height], scale);
+            let anchor = POINT { x: x.round() as i32, y: y.round() as i32 };
+            let source = frame.pixels;
+            let pixels = if (scale - frame.scale).abs() < 0.001 {
+                source
+            } else {
+                let mut dest = tiny_skia::Pixmap::new(width as u32, height as u32).ok_or("Invalid artwork")?;
+                let paint =
+                    tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                let ratio = scale / frame.scale;
+                dest.draw_pixmap(0, 0, source.as_ref(), &paint, tiny_skia::Transform::from_scale(ratio, ratio), None);
+                dest
+            };
+            if index == self.pictures.len() {
+                self.pictures.push(Surface::new(false)?);
+            }
+            self.pictures[index].display(anchor, &pixels);
+            for hit in frame.hits {
+                if next == self.buttons.len() {
+                    self.buttons.push(Surface::new(true)?);
+                }
+                let area = &mut self.buttons[next];
+                let hwnd = area.0.hwnd;
+                LIVE_TAPS.with(|all| {
+                    let mut entries = all.borrow_mut();
+                    if let Some(slot) = entries.iter_mut().find(|(key, _)| *key == hwnd) {
+                        if slot.1 == hit.tap {
+                            return;
+                        }
+                        slot.1 = hit.tap;
+                    } else {
+                        entries.push((hwnd, hit.tap));
+                    }
+                    // SAFETY: this is our live hit surface on its owning thread, the
+                    // title is copied synchronously and is never derived from screen text.
+                    unsafe {
+                        let _ = SetWindowTextW(hwnd, &windows::core::HSTRING::from(hit.tap.label()));
+                    }
+                });
+                let [dx, dy, w, h] = hit.bounds.map(|v| (v * scale).round() as i32);
+                let mut layer = tiny_skia::Pixmap::new(w as u32, h as u32).ok_or("Invalid control")?;
+                layer.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 1));
+                area.display(POINT { x: anchor.x + dx, y: anchor.y + dy }, &layer);
+                next += 1;
+            }
+        }
+        self.buttons.truncate(next);
+        Ok(())
     }
 }

@@ -28,6 +28,7 @@ const SETUP: &str = "setup";
 const QUIT: &str = "quit";
 const UPDATE: &str = "update";
 const COPY_LAST: &str = "copy-last";
+const LIVE: &str = "live";
 /// How much of the last dictation its menu line shows.
 const PREVIEW_CHARS: usize = 28;
 
@@ -35,6 +36,7 @@ const PREVIEW_CHARS: usize = 28;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     Open,
+    Live,
     Setup,
     Quit,
     /// The update line: checks, or restarts into a downloaded update.
@@ -76,6 +78,7 @@ pub enum Message {
 }
 
 struct App {
+    inputs: std::sync::mpsc::Sender<crate::dictation::Input>,
     dictation: Arc<Mutex<Status>>,
     settings: Arc<RwLock<Settings>>,
     updates: Updates,
@@ -109,6 +112,7 @@ struct Tray {
 /// Runs until "Quit likh". With `first_run_marker`, onboarding opens
 /// straight away and the marker is written once it finishes.
 pub fn run(
+    inputs: std::sync::mpsc::Sender<crate::dictation::Input>,
     dictation: Arc<Mutex<Status>>,
     settings: Arc<RwLock<Settings>>,
     first_run_marker: Option<PathBuf>,
@@ -119,6 +123,7 @@ pub fn run(
     let boot = move || {
         let shortcut = settings.read().map(|s| s.shortcut).unwrap_or_default();
         let mut app = App {
+            inputs: inputs.clone(),
             dictation: dictation.clone(),
             settings: settings.clone(),
             updates: updates.clone(),
@@ -179,7 +184,7 @@ impl App {
             }
             Message::Tray(pick @ (Pick::Microphone | Pick::Actions | Pick::Shortcut)) => {
                 let tab = match pick {
-                    Pick::Actions => panel::Tab::Commands,
+                    Pick::Actions => panel::Tab::Review,
                     Pick::Shortcut => panel::Tab::Shortcuts,
                     _ => panel::Tab::Dictation,
                 };
@@ -191,18 +196,20 @@ impl App {
                         if pick == Pick::Shortcut {
                             to_tab = Task::batch([to_tab, panel.update(panel::Message::ChangeShortcut)]);
                         }
-                        // Review and Details are about a command-key command.
-                        if pick == Pick::Actions {
-                            let view = panel::CommandsView::CommandKey;
-                            to_tab = Task::batch([to_tab, panel.update(panel::Message::CommandsView(view))]);
-                        }
                         Task::batch([opened, to_tab.map(move |message| Message::Panel(id, message))])
                     }
                     None => opened,
                 }
             }
             Message::Tray(Pick::Setup) | Message::Panel(_, panel::Message::RunSetup) => self.open_setup(),
-            Message::Tray(Pick::Quit) => iced::exit(),
+            Message::Tray(Pick::Live) => {
+                let _ = self.inputs.send(crate::dictation::Input::Live);
+                Task::none()
+            }
+            Message::Tray(Pick::Quit) => {
+                crate::live::shutdown();
+                iced::exit()
+            }
             Message::Tray(Pick::Update) => {
                 match self.updates.state() {
                     State::Ready { .. } => self.restart_to_update(),
@@ -347,6 +354,7 @@ fn build(hold_to_talk: &str) -> Option<Tray> {
     let update = MenuItem::with_id(UPDATE, line, enabled, None);
     let items = [
         &shortcut as &dyn tray_icon::menu::IsMenuItem,
+        &MenuItem::with_id(LIVE, "Start or stop Live", true, None),
         &copy_last,
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id(OPEN, "Open likh", true, None),
@@ -404,6 +412,7 @@ pub fn copy_line(last: Option<&str>) -> (String, bool) {
 pub fn pick_for_menu(id: &str) -> Option<Pick> {
     match id {
         OPEN => Some(Pick::Open),
+        LIVE => Some(Pick::Live),
         COPY_LAST => Some(Pick::CopyLast),
         SETUP => Some(Pick::Setup),
         QUIT => Some(Pick::Quit),

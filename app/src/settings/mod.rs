@@ -99,6 +99,10 @@ pub struct Settings {
     pub mouse: MouseTrigger,
     /// Hold it and say an action (`actions/`): `hotkey::ACTION_KEY` unless changed; None is off.
     pub action_key: Option<Binding>,
+    /// Tool access is fixed at the beginning of each Live conversation.
+    pub live_desktop: bool,
+    pub live_sessions: bool,
+    pub live_visuals: bool,
     /// A mouse button that works like the action key. Never the same button as `mouse`.
     pub action_mouse: MouseTrigger,
     pub mode: Mode,
@@ -140,6 +144,9 @@ impl Default for Settings {
             paste_last: Some(crate::hotkey::PASTE_LAST),
             mouse: MouseTrigger::default(),
             action_key: Some(crate::hotkey::ACTION_KEY),
+            live_desktop: true,
+            live_sessions: true,
+            live_visuals: true,
             action_mouse: MouseTrigger::default(),
             mode: Mode::default(),
             engine: Engine::default(),
@@ -173,7 +180,7 @@ impl Default for Settings {
 pub fn folder() -> Option<PathBuf> {
     match std::env::var_os("LIKH_HOME") {
         Some(home) => Some(PathBuf::from(home)),
-        None => dirs::data_local_dir().map(|dir| dir.join("likh")),
+        None => dirs::data_local_dir().map(|dir| dir.join(if preview() { "likh-live-preview" } else { "likh" })),
     }
 }
 
@@ -188,9 +195,27 @@ pub fn adopt_murmur_folder(data: &Path) -> Result<bool, String> {
     std::fs::rename(&old, &new).map(|()| true).map_err(|error| error.to_string())
 }
 
+pub fn preview() -> bool {
+    cfg!(feature = "live-preview") && std::env::var_os("LIKH_HOME").is_none()
+}
+
 impl Settings {
     pub fn load() -> Self {
-        folder().map(|dir| Self::load_from(&dir.join("settings.json"))).unwrap_or_default()
+        let file = folder().map(|dir| dir.join("settings.json"));
+        let mut chosen = file.as_deref().map(Self::load_from).unwrap_or_default();
+        if preview() {
+            if !file.is_some_and(|path| path.is_file()) {
+                // Existing releases may already own Ctrl+Space and Ctrl+Shift+Space.
+                chosen.shortcut =
+                    Binding { ctrl: true, alt: true, shift: false, win: false, key: crate::hotkey::KeyName("D") };
+                chosen.action_key = Some(Binding { key: crate::hotkey::KeyName("L"), ..chosen.shortcut });
+                chosen.paste_last = None;
+                chosen.commands = false;
+            }
+            chosen.start_with_windows = false;
+            chosen.auto_update = false;
+        }
+        chosen
     }
 
     pub fn load_from(path: &Path) -> Self {

@@ -1,0 +1,29 @@
+[package]
+name = "likh-sessions"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Likh's typed, approval-gated tools for T3 Code, Codex and Claude Code sessions"
+
+[dependencies]
+likh-t3 = {path = "../likh-t3"}
+likh-cli = {path = "../likh-cli"}
+serde_json = "1"
+
+[dev-dependencies]
+ureq = {version="3", features=["json"]}
+
+# Test-only stand-in for t3, codex and claude (picks its role from its file name).
+[[bin]]
+name = "likh-sessions-fake"
+path = "fake/main.rs"
+test = false
+doc = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+todo = "deny"
+dbg_macro = "deny"

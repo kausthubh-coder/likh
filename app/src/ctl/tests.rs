@@ -7,6 +7,13 @@ fn idle() -> Status {
 }
 
 #[test]
+fn control_pipe_can_stop_live_but_cannot_approve_work() {
+    assert_eq!(answer("live", &idle(), &State::Idle).1, Some(Input::Live));
+    assert_eq!(answer("live-stop", &idle(), &State::Idle).1, Some(Input::LiveTap(crate::pill::live::Tap::Stop)));
+    assert_eq!(answer("allow", &idle(), &State::Idle).0["ok"], false);
+}
+
+#[test]
 fn start_stop_and_cancel_drive_a_dictation() {
     assert_eq!(answer("start", &idle(), &State::Idle), (json!({ "ok": true }), Some(Input::Hold)));
     assert_eq!(answer("stop", &idle(), &State::Idle), (json!({ "ok": true }), Some(Input::Stop)));
@@ -60,7 +67,7 @@ fn an_unknown_command_lists_the_real_ones() {
     assert_eq!(reply["ok"], false);
     assert_eq!(
         reply["error"],
-        "unknown command \"paste\"; try one of status, start, stop, action-start, action-stop, cancel, paste-last, retry, copy-last, quit, open, update, install-update, diagnostics"
+        "unknown command \"paste\"; try one of status, start, stop, live, live-stop, live-mute, action-start, action-stop, cancel, paste-last, retry, copy-last, quit, open, update, install-update, diagnostics"
     );
 }
 

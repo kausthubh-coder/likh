@@ -54,7 +54,7 @@ impl Default for Binding {
 /// keys, so people coming from it already know them.
 pub const PASTE_LAST: Binding = Binding { ctrl: false, alt: true, shift: true, win: false, key: KeyName("Z") };
 
-/// Hold it and say an action, out of the box: the dictation shortcut plus Shift.
+/// The Live toggle uses the dictation shortcut plus Shift on a fresh installation.
 pub const ACTION_KEY: Binding = Binding { ctrl: true, alt: false, shift: true, win: false, key: KeyName("Space") };
 
 /// The window in front: where an action's result goes, and what `{app}` and `{title}` say.
@@ -556,9 +556,7 @@ mod other {
         fn inputs(self) -> (Option<Input>, fn() -> Option<Input>) {
             match self {
                 Slot::Shortcut | Slot::Mouse => (Some(Input::Hold), || Some(Input::Release(std::time::Instant::now()))),
-                Slot::Action | Slot::ActionMouse => {
-                    (Some(Input::ActionHold), || Some(Input::Release(std::time::Instant::now())))
-                }
+                Slot::Action | Slot::ActionMouse => (Some(Input::Live), || None),
                 Slot::PasteLast => (None, || Some(Input::PasteLast)),
             }
         }
@@ -588,12 +586,16 @@ mod other {
         }
         let optional = [
             (Slot::PasteLast, triggers.paste_last.map(String::from), "pasting the last dictation"),
-            (Slot::Action, triggers.action_key.map(String::from), "the action key"),
+            (Slot::Action, triggers.action_key.map(String::from), "the Live shortcut"),
             (Slot::Mouse, mouse_name(triggers.mouse), "the mouse button"),
-            (Slot::ActionMouse, mouse_name(triggers.action_mouse), "the action key's mouse button"),
+            (Slot::ActionMouse, mouse_name(triggers.action_mouse), "the Live mouse button"),
         ];
         for (slot, keys, what) in optional {
-            if let Err(reason) = set(slot, keys) {
+            let registered = set(slot, keys);
+            if matches!(slot, Slot::Action) {
+                super::note_action_key(registered.is_err());
+            }
+            if let Err(reason) = registered {
                 crate::diagnostics::warn("hotkey", format!("{what} won't work: {reason}"));
             }
         }

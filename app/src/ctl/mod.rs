@@ -22,10 +22,13 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 mod tests;
 
-pub const COMMANDS: [&str; 14] = [
+pub const COMMANDS: [&str; 17] = [
     "status",
     "start",
     "stop",
+    "live",
+    "live-stop",
+    "live-mute",
     "action-start",
     "action-stop",
     "cancel",
@@ -44,7 +47,7 @@ fn name() -> std::io::Result<Name<'static>> {
     // A test instance with its own `LIKH_HOME` gets its own pipe, named after that folder.
     let instance = std::env::var_os("LIKH_HOME")
         .and_then(|home| PathBuf::from(home).file_name().map(|name| format!("-{}", name.to_string_lossy())))
-        .unwrap_or_default();
+        .unwrap_or_else(|| if crate::settings::preview() { "-preview-v2".to_owned() } else { String::new() });
     format!("likh-{user}{instance}.sock").to_ns_name::<GenericNamespaced>()
 }
 
@@ -128,6 +131,7 @@ pub fn serve(
             let _ = connection.get_mut().write_all(format!("{answer}\n").as_bytes());
             drop(connection);
             if quitting {
+                crate::live::shutdown();
                 std::process::exit(0);
             }
         }
@@ -145,6 +149,7 @@ pub fn answer(command: &str, status: &Status, update: &crate::update::State) -> 
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "dictation": status,
+                "live": crate::live::status(),
                 "codex": crate::onboarding::check_codex_now(),
                 // Clean up, names and the action router wait for ChatGPT's allowance until then.
                 "allowance": { "paused_until": crate::allowance::paused_until_now() },
@@ -152,6 +157,9 @@ pub fn answer(command: &str, status: &Status, update: &crate::update::State) -> 
             }),
             None,
         ),
+        "live" => (ok, Some(Input::Live)),
+        "live-stop" => (ok, Some(Input::LiveTap(crate::pill::live::Tap::Stop))),
+        "live-mute" => (ok, Some(Input::LiveTap(crate::pill::live::Tap::Mute))),
         "start" => (ok, Some(Input::Hold)),
         "stop" => (ok, Some(Input::Stop)),
         "action-start" => (ok, Some(Input::ActionHold)),
