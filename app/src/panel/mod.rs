@@ -204,6 +204,8 @@ pub enum Message {
     /// The report and likh's numbers as JSON, for a bug report.
     CopyReport,
     Open(&'static str),
+    /// macOS: the Accessibility list, so likh can hear its keys.
+    OpenKeySettings,
     Close,
     Drag,
     /// Manage existing action files when opening a review.
@@ -761,6 +763,7 @@ impl Panel {
                 };
             }
             Message::Open(url) => crate::shared::open_url(url),
+            Message::OpenKeySettings => hotkey::open_accessibility_settings(),
             Message::Close => return window::close(self.window),
             Message::Drag => return window::drag(self.window),
             Message::Action(message) => return self.update_actions(message),
@@ -1164,11 +1167,9 @@ impl Panel {
             ),
             // Holding them would do nothing, so the fix is the first thing on the tab.
             // macOS: no keys work until likh has Accessibility, and the fix is there, not new keys.
-            None if hotkey::shortcut_taken() && cfg!(target_os = "macos") => (
-                hotkey::why_unheard().into(),
-                Tone::Danger,
-                link(p, "Open settings", Message::Open(crate::shared::ACCESSIBILITY_SETTINGS)),
-            ),
+            None if hotkey::shortcut_taken() && cfg!(target_os = "macos") => {
+                (hotkey::why_unheard().into(), Tone::Danger, link(p, "Open settings", Message::OpenKeySettings))
+            }
             None if hotkey::shortcut_taken() => {
                 (hotkey::why_unheard().into(), Tone::Danger, link(p, "Change", Message::ChangeShortcut))
             }

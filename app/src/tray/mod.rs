@@ -71,6 +71,9 @@ pub enum Pick {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// iced's loop is running, so winit is done launching.
+    #[cfg(target_os = "macos")]
+    Launched,
     Tray(Pick),
     Setup(window::Id, onboarding::Message),
     Panel(window::Id, panel::Message),
@@ -134,6 +137,8 @@ pub fn run(
             ui_requests: ui_requests.clone(),
         };
         let task = if app.first_run_marker.is_some() { app.open_setup() } else { Task::none() };
+        #[cfg(target_os = "macos")]
+        let task = Task::batch([Task::done(Message::Launched), task]);
         (app, task)
     };
     let mut daemon = iced::daemon(boot, App::update, App::view)
@@ -173,6 +178,13 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
+            #[cfg(target_os = "macos")]
+            Message::Launched => {
+                if self.setup.is_none() && self.panel.is_none() {
+                    crate::pill::use_up_launch_activation();
+                }
+                Task::none()
+            }
             Message::Tray(Pick::Open) => {
                 if let Some((id, _)) = self.setup {
                     window::gain_focus(id)

@@ -355,7 +355,7 @@ impl Onboarding {
             }
             Message::GetGroqKey => crate::shared::open_url(groq::KEYS_URL),
             Message::OpenMicSettings => crate::shared::open_url(crate::shared::MIC_SETTINGS),
-            Message::OpenKeySettings => crate::shared::open_url(crate::shared::ACCESSIBILITY_SETTINGS),
+            Message::OpenKeySettings => hotkey::open_accessibility_settings(),
             // Closing the window ends `likh onboarding`; inside the app, likh stays in the tray.
             Message::Finish => {
                 self.finished = true;
@@ -416,17 +416,6 @@ impl Onboarding {
             }
             Message::KeepShortcut => return self.stop_capturing(None),
             Message::Watch => {
-                // macOS: the Accessibility permission just came on, so the keys can start now.
-                #[cfg(target_os = "macos")]
-                if hotkey::shortcut_taken()
-                    && hotkey::accessibility_granted()
-                    && let Some(settings) = &self.settings
-                {
-                    let triggers = hotkey::Triggers::from(&settings.read().map(|s| s.clone()).unwrap_or_default());
-                    if let Err(reason) = hotkey::start_again(triggers) {
-                        crate::diagnostics::warn("hotkey", format!("still can't hear the keys: {reason}"));
-                    }
-                }
                 let phase =
                     self.dictation.as_ref().map(|d| d.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).phase);
                 self.practice.listening = matches!(phase, Some(Phase::Recording | Phase::HandsFree));

@@ -14,8 +14,8 @@ use super::{CANVAS, Command, Look};
 use dispatch2::DispatchQueue;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSColor, NSImage, NSImageScaling, NSImageView, NSPanel, NSScreen, NSStatusWindowLevel, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSColor, NSImage, NSImageScaling, NSImageView, NSPanel, NSScreen,
+    NSStatusWindowLevel, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
@@ -37,6 +37,25 @@ thread_local! {
 /// The system's "Reduce motion" (Accessibility, Display).
 pub fn animations_on() -> bool {
     !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+/// For a launch that opens no window. winit asks to be the active app as it
+/// starts, and with no window up macOS keeps that for the first one: the pill,
+/// which then took focus from the app being dictated into, once per launch
+/// (2026-12-26). So the empty panel shows once now, while likh is a
+/// background-only app, which macOS never makes active. Taking the request back
+/// (`deactivate`), or being background-only at any other moment, didn't work.
+pub fn use_up_launch_activation() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    place();
+    DispatchQueue::main().exec_async(|| {
+        hide();
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        // The menu bar app its Info.plist says.
+        NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    });
 }
 
 /// Starts the pill's thread. Commands arrive on `commands`; it sleeps between them.

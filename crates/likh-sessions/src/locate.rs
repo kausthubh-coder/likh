@@ -55,7 +55,8 @@ fn on_path(file: &str) -> Option<PathBuf> {
 /// script on macOS, `t3.cmd` on Windows). We run the real executable, never
 /// the `.cmd`, because user text must not pass through cmd.exe.
 fn find_t3(home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(found) = on_path(&exe("t3")) {
+    // T3's desktop app puts its launcher in ~/.local/bin, which a GUI launch's PATH leaves out.
+    if let Some(found) = likh_cli::find(&exe("t3")) {
         return Some(found);
     }
     let t3_home = std::env::var_os("T3CODE_HOME")

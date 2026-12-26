@@ -336,18 +336,46 @@ fn note_shortcut(taken: bool) {
 pub const NEEDS_ACCESSIBILITY: &str =
     "likh needs Accessibility access to hear its keys. Allow it in System Settings, Privacy & Security, Accessibility.";
 
-/// macOS: likh is on the Accessibility list, so it can listen for keys.
-#[cfg(target_os = "macos")]
-pub fn accessibility_granted() -> bool {
-    handy_keys::check_accessibility()
+/// macOS: puts likh on the Accessibility list, still off, with the system's own
+/// prompt, then opens the list. Opening it alone shows no likh to turn on.
+pub fn open_accessibility_settings() {
+    // enigo asks for the permission as it starts; what it returns doesn't matter here.
+    let _ = enigo::Enigo::new(&enigo::Settings::default());
+    crate::shared::open_url(crate::shared::ACCESSIBILITY_SETTINGS);
 }
 
-/// macOS: starts every key again, once the Accessibility permission is on.
+/// macOS: starts every key the moment the Accessibility permission comes on,
+/// whichever window it was turned on from, then calls `started`. It looks once
+/// a second, only until then.
 #[cfg(target_os = "macos")]
-pub fn start_again(triggers: Triggers) -> Result<(), String> {
-    let started = other::start_all(triggers);
-    note_shortcut(started.is_err());
-    started
+pub fn start_when_allowed(
+    settings: std::sync::Arc<std::sync::RwLock<crate::settings::Settings>>,
+    started: impl FnOnce() + Send + 'static,
+) {
+    let watch = move || {
+        let mut told = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if !handy_keys::check_accessibility() {
+                continue;
+            }
+            let triggers = Triggers::from(&settings.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            match other::start_all(triggers) {
+                Ok(()) => break,
+                Err(reason) if !told => {
+                    told = true;
+                    crate::diagnostics::warn("hotkey", format!("still can't hear the keys: {reason}"));
+                }
+                Err(_) => {}
+            }
+        }
+        note_shortcut(false);
+        crate::diagnostics::info("hotkey", "Accessibility is on; likh hears its keys.");
+        started();
+    };
+    if let Err(error) = std::thread::Builder::new().name("likh-access".into()).spawn(watch) {
+        crate::diagnostics::error("hotkey", format!("restart likh once Accessibility is on: {error}"));
+    }
 }
 
 /// Why the shortcut does nothing when it can't start, in the views' few words.
@@ -517,24 +545,23 @@ fn escape_wanted() -> bool {
     ESCAPE_FOR_DICTATION.load(Ordering::SeqCst) || ESCAPE_FOR_ACTION.load(Ordering::SeqCst)
 }
 
-/// macOS: handy-keys for every key and button. Each listener is its own
-/// event tap on its own thread, and handy-keys can't change one from outside
-/// its thread, so changing a key starts a new listener and retires the old
-/// one: it notices it's stale at its next event (its keys stay taken until
-/// then, at most one press). Esc has a listener of its own that never blocks
-/// the key, so Esc still reaches apps; it cancels only while there's
-/// something to cancel. Taken keys aren't a thing here: every listener needs
-/// the Accessibility permission, and without it none starts.
+/// macOS: one handy-keys event tap for every key and button, on one thread
+/// that sleeps until a key moves. handy-keys' own `HotkeyManager` wakes ten
+/// times a second for as long as it lives, and each one is another tap every
+/// keystroke on the Mac waits for, so likh does the matching itself (`Keys`).
+/// Esc is heard but never taken, so it still reaches apps; it cancels only
+/// while there's something to cancel. Taken keys aren't a thing here: the tap
+/// needs the Accessibility permission, and without it nothing starts.
 #[cfg(not(target_os = "windows"))]
 mod other {
     use super::{MouseTrigger, Triggers};
     use crate::dictation::Input;
-    use handy_keys::{Hotkey, HotkeyManager, HotkeyState};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use handy_keys::{BlockingHotkeys, Hotkey, Key, KeyEvent, KeyboardListener, Modifiers};
+    use std::collections::HashSet;
     use std::sync::mpsc::Sender;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
-    /// What a listener does.
+    /// What a key does.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Slot {
         Shortcut,
@@ -545,45 +572,131 @@ mod other {
     }
 
     impl Slot {
-        const ALL: [Slot; 5] = [Slot::Shortcut, Slot::PasteLast, Slot::Action, Slot::Mouse, Slot::ActionMouse];
-
-        fn index(self) -> usize {
-            Slot::ALL.iter().position(|slot| *slot == self).unwrap_or_default()
+        fn pressed(self) -> Option<Input> {
+            match self {
+                Slot::Shortcut | Slot::Mouse => Some(Input::Hold),
+                Slot::Action | Slot::ActionMouse => Some(Input::Live),
+                Slot::PasteLast => None,
+            }
         }
 
-        /// What going down and coming up send. Paste last waits for its keys
-        /// to come up, so the paste isn't read as a shortcut.
-        fn inputs(self) -> (Option<Input>, fn() -> Option<Input>) {
+        /// Paste last waits for its keys to come up, so the paste isn't read as a shortcut.
+        fn released(self) -> Option<Input> {
             match self {
-                Slot::Shortcut | Slot::Mouse => (Some(Input::Hold), || Some(Input::Release(std::time::Instant::now()))),
-                Slot::Action | Slot::ActionMouse => (Some(Input::Live), || None),
-                Slot::PasteLast => (None, || Some(Input::PasteLast)),
+                Slot::Shortcut | Slot::Mouse => Some(Input::Release(std::time::Instant::now())),
+                Slot::Action | Slot::ActionMouse => None,
+                Slot::PasteLast => Some(Input::PasteLast),
             }
         }
     }
 
-    /// Bumped each time a slot's listener is replaced: an older one stops at its next event.
-    static GENERATIONS: [AtomicU64; 5] =
-        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    /// Picking new keys in likh's window: listeners ignore what they hear.
-    static PAUSED: AtomicBool = AtomicBool::new(false);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Heard {
+        Pressed(Slot),
+        Released(Slot),
+        Escape,
+    }
+
+    /// Which keys are likh's and which are down. Fed one event at a time.
+    #[derive(Default)]
+    pub struct Keys {
+        slots: Vec<(Slot, Hotkey)>,
+        /// Physically down: a key repeating while it's held isn't a new press.
+        down: Vec<Key>,
+        /// Went down as a shortcut and hasn't come up.
+        pressed: Vec<(Slot, Key)>,
+        /// Picking new keys in likh's window: they reach the window and do nothing.
+        pub paused: bool,
+    }
+
+    impl Keys {
+        pub fn put(&mut self, slot: Slot, hotkey: Option<Hotkey>) {
+            self.slots.retain(|(taken, _)| *taken != slot);
+            self.slots.extend(hotkey.map(|hotkey| (slot, hotkey)));
+        }
+
+        pub fn hear(&mut self, event: &KeyEvent) -> Vec<Heard> {
+            let Some(key) = event.key else { return Vec::new() };
+            if !event.is_key_down {
+                self.down.retain(|held| *held != key);
+                let up = self.pressed.iter().filter(|(_, held)| *held == key).map(|(slot, _)| Heard::Released(*slot));
+                let up = up.collect();
+                self.pressed.retain(|(_, held)| *held != key);
+                return up;
+            }
+            if self.down.contains(&key) {
+                return Vec::new();
+            }
+            self.down.push(key);
+            if self.paused {
+                return Vec::new();
+            }
+            // Any modifiers: while the shortcut is held, its own are down too.
+            if key == Key::Escape {
+                return vec![Heard::Escape];
+            }
+            // macOS adds Fn to F1-F12, Home and the like by itself.
+            let modifiers = event.modifiers.difference(Modifiers::FN);
+            let hit: Vec<Slot> = self
+                .slots
+                .iter()
+                .filter(|(_, hotkey)| hotkey.key == Some(key) && hotkey.modifiers.matches(modifiers))
+                .map(|(slot, _)| *slot)
+                .collect();
+            self.pressed.extend(hit.iter().map(|slot| (*slot, key)));
+            hit.into_iter().map(Heard::Pressed).collect()
+        }
+
+        /// What the app in front mustn't see: likh's keys, and one that's held
+        /// under any modifiers. Letting go of Ctrl before Space would otherwise
+        /// type spaces until Space comes up too.
+        pub fn blocked(&self) -> HashSet<Hotkey> {
+            if self.paused {
+                return HashSet::new();
+            }
+            let mut blocked = HashSet::new();
+            let mut block = |modifiers: Modifiers, key: Option<Key>| {
+                blocked.insert(Hotkey { modifiers, key });
+                blocked.insert(Hotkey { modifiers: modifiers | Modifiers::FN, key });
+            };
+            for (_, hotkey) in &self.slots {
+                block(hotkey.modifiers, hotkey.key);
+            }
+            let groups = [Modifiers::CTRL, Modifiers::OPT, Modifiers::SHIFT, Modifiers::CMD];
+            for (_, key) in &self.pressed {
+                for mix in 0..1u8 << groups.len() {
+                    let held = groups.iter().enumerate().filter(|(bit, _)| mix & (1 << bit) != 0);
+                    block(held.fold(Modifiers::empty(), |all, (_, group)| all | *group), Some(*key));
+                }
+            }
+            blocked
+        }
+    }
+
+    static KEYS: LazyLock<Mutex<Keys>> = LazyLock::new(Mutex::default);
+    /// `Keys::blocked`, where the event tap reads it.
+    static BLOCKED: LazyLock<BlockingHotkeys> = LazyLock::new(BlockingHotkeys::default);
+    static LISTENING: Mutex<bool> = Mutex::new(false);
     static DICTATION: OnceLock<Mutex<Sender<Input>>> = OnceLock::new();
 
-    /// Esc's listener is running.
-    static ESCAPE_STARTED: AtomicBool = AtomicBool::new(false);
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Changes the keys, then what the tap holds back.
+    fn change<T>(with: impl FnOnce(&mut Keys) -> T) -> T {
+        let mut keys = lock(&KEYS);
+        let result = with(&mut keys);
+        *lock(&BLOCKED) = keys.blocked();
+        result
+    }
 
     pub fn spawn(dictation: Sender<Input>, triggers: Triggers) -> Result<(), String> {
         let _ = DICTATION.set(Mutex::new(dictation));
         start_all(triggers)
     }
 
-    /// Every listener, each replacing its slot's old one.
     pub fn start_all(triggers: Triggers) -> Result<(), String> {
-        if !ESCAPE_STARTED.load(Ordering::SeqCst)
-            && let Err(reason) = listen_for_escape()
-        {
-            crate::diagnostics::warn("hotkey", format!("Esc won't cancel: {reason}"));
-        }
         let optional = [
             (Slot::PasteLast, triggers.paste_last.map(String::from), "pasting the last dictation"),
             (Slot::Action, triggers.action_key.map(String::from), "the Live shortcut"),
@@ -612,72 +725,58 @@ mod other {
     }
 
     pub fn pause(paused: bool) {
-        PAUSED.store(paused, Ordering::SeqCst);
+        change(|keys| keys.paused = paused);
     }
 
-    /// Puts `keys` on `slot` (None turns it off) and retires its old listener.
+    /// Puts `keys` on `slot`, or turns it off with None. On error the old ones stay.
     pub fn set(slot: Slot, keys: Option<String>) -> Result<(), String> {
-        let generation = GENERATIONS[slot.index()].fetch_add(1, Ordering::SeqCst) + 1;
-        let Some(keys) = keys else { return Ok(()) };
-        let (down, up) = slot.inputs();
-        listen(&keys, true, move |state| {
-            if GENERATIONS[slot.index()].load(Ordering::SeqCst) != generation {
-                return Flow::Stop;
-            }
-            if PAUSED.load(Ordering::SeqCst) {
-                return Flow::Go;
-            }
-            match state {
-                HotkeyState::Pressed => down.clone().map_or(Flow::Go, send),
-                HotkeyState::Released => up().map_or(Flow::Go, send),
-            }
-        })
+        let hotkey: Option<Hotkey> =
+            keys.map(|keys| keys.parse()).transpose().map_err(|error: handy_keys::Error| error.to_string())?;
+        if hotkey.is_some() {
+            listen()?;
+        }
+        change(|keys| keys.put(slot, hotkey));
+        Ok(())
     }
 
-    /// Esc, heard but never taken from the app in front.
-    fn listen_for_escape() -> Result<(), String> {
-        let started = listen("Escape", false, |state| match state {
-            HotkeyState::Pressed if super::escape_wanted() => send(Input::Cancel),
-            _ => Flow::Go,
-        });
-        ESCAPE_STARTED.store(started.is_ok(), Ordering::SeqCst);
-        started
-    }
-
-    enum Flow {
-        Go,
-        Stop,
-    }
-
-    fn send(input: Input) -> Flow {
-        let sent = DICTATION
-            .get()
-            .map(|dictation| dictation.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(input).is_ok());
-        if sent == Some(false) { Flow::Stop } else { Flow::Go }
-    }
-
-    /// One listener for one hotkey on its own thread, until `on` says stop.
-    /// `block` keeps the keys from the app in front.
-    fn listen(
-        hotkey: &str,
-        block: bool,
-        mut on: impl FnMut(HotkeyState) -> Flow + Send + 'static,
-    ) -> Result<(), String> {
-        let manager = if block { HotkeyManager::new_with_blocking() } else { HotkeyManager::new() }
-            .map_err(|error| explain(&error.to_string()))?;
-        let keys: Hotkey = hotkey.parse().map_err(|error: handy_keys::Error| error.to_string())?;
-        let id = manager.register(keys).map_err(|error| error.to_string())?;
+    /// Starts the one listener, unless it's already running.
+    fn listen() -> Result<(), String> {
+        let mut listening = lock(&LISTENING);
+        if *listening {
+            return Ok(());
+        }
+        let listener =
+            KeyboardListener::new_with_blocking(BLOCKED.clone()).map_err(|error| explain(&error.to_string()))?;
         std::thread::Builder::new()
             .name("likh-hotkey".into())
             .spawn(move || {
-                while let Ok(event) = manager.recv() {
-                    if event.id == id && matches!(on(event.state), Flow::Stop) {
-                        return;
+                while let Ok(event) = listener.recv() {
+                    // Every key typed anywhere passes here: only likh's own cost more than a look.
+                    let mut keys = lock(&KEYS);
+                    let heard = keys.hear(&event);
+                    if !heard.is_empty() {
+                        *lock(&BLOCKED) = keys.blocked();
                     }
+                    drop(keys);
+                    heard.into_iter().for_each(send);
                 }
+                *lock(&LISTENING) = false;
             })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        *listening = true;
+        Ok(())
+    }
+
+    fn send(heard: Heard) {
+        let input = match heard {
+            Heard::Pressed(slot) => slot.pressed(),
+            Heard::Released(slot) => slot.released(),
+            Heard::Escape => super::escape_wanted().then_some(Input::Cancel),
+        };
+        if let (Some(input), Some(dictation)) = (input, DICTATION.get()) {
+            // Fails only while likh is quitting.
+            let _ = lock(dictation).send(input);
+        }
     }
 
     /// handy-keys' error, or what to do about the usual one.

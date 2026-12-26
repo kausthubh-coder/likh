@@ -186,6 +186,8 @@ fn run(skip_onboarding: bool) -> ExitCode {
     if settings.read().is_ok_and(|s| s.auto_update) {
         updates.check_if_due();
     }
+    #[cfg(target_os = "macos")]
+    let windows = ui.clone();
     if let Err(error) = ctl::serve(dictation.clone(), status.clone(), ui, updates.clone()) {
         diagnostics::warn("ctl", format!("`likh ctl` won't work this time: {error}"));
     }
@@ -221,6 +223,11 @@ fn run(skip_onboarding: bool) -> ExitCode {
                 };
                 pill.show(show);
             }
+            // The menu's shortcut line and any open window read the new state on their next draw.
+            #[cfg(target_os = "macos")]
+            hotkey::start_when_allowed(settings.clone(), move || {
+                let _ = windows.unbounded_send(tray::Pick::UpdateChanged);
+            });
         }
     }
 
