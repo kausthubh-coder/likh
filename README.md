@@ -6,7 +6,9 @@
 - **Native and light.** Rust, drawn on the CPU, with no browser engine. Idle, it uses about 11 MB of memory and no CPU.
 - **Local and observable.** Nothing leaves your machine except the audio you dictate, which goes to ChatGPT. `likh ctl status` shows what it's doing.
 
-> **Status:** early development. Nothing is released yet. **Codex sign-in:** likh uses an internal ChatGPT endpoint the same way the Codex app does, and OpenAI can change it at any time. See [docs/codex.md](docs/codex.md).
+> **Status:** alpha. [Download it for Windows](https://getlikh.vercel.app). Mac is earlier.
+>
+> **Codex sign-in:** likh uses an internal ChatGPT endpoint the same way the Codex app does, and OpenAI can change it at any time. See [docs/codex.md](docs/codex.md).
 
 ## Develop
 
